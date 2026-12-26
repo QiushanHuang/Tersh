@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="78" height="30" viewBox="0 0 78 30" role="img" aria-label="Setup">
+  <title>Setup</title>
+  <rect x=".5" y=".5" width="77" height="29" rx="6" fill="#142635" stroke="#2e4b5d"/>
+  <g transform="translate(10 7)" fill="none" stroke="#c9b9ff" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"><path d="M1.4 4.5h3m4.3 0h5.9M1.4 11.5h6m4.3 0h2.9"/><circle cx="6.5" cy="4.5" r="2.1"/><circle cx="9.5" cy="11.5" r="2.1"/></g>
+  <text x="50" y="20" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',Arial,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" font-weight="600" fill="#f1f7fc">Setup</text>
+</svg>

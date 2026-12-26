@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="122" height="30" viewBox="0 0 122 30" role="img" aria-label="Jump hosts">
+  <title>Jump hosts</title>
+  <rect x=".5" y=".5" width="121" height="29" rx="6" fill="#142635" stroke="#2e4b5d"/>
+  <g transform="translate(10 7)" fill="none" stroke="#c9b9ff" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"><rect x="5.5" y="1" width="5" height="4" rx=".9"/><rect x="1" y="11" width="5" height="4" rx=".9"/><rect x="10" y="11" width="5" height="4" rx=".9"/><path d="M8 5v3M3.5 11V8h9v3"/></g>
+  <text x="72" y="20" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',Arial,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" font-weight="600" fill="#f1f7fc">Jump hosts</text>
+</svg>

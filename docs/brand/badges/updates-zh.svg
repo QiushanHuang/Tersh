@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="74" height="30" viewBox="0 0 74 30" role="img" aria-label="更新">
+  <title>更新</title>
+  <rect x=".5" y=".5" width="73" height="29" rx="6" fill="#142635" stroke="#2e4b5d"/>
+  <g transform="translate(10 7)" fill="none" stroke="#c9b9ff" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"><path d="M1.3 2.3h6.1l7.2 7.2-5.3 5.1-8-8Z"/><circle cx="5" cy="5.4" r=".95"/></g>
+  <text x="48" y="20" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',Arial,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" font-weight="600" fill="#f1f7fc">更新</text>
+</svg>

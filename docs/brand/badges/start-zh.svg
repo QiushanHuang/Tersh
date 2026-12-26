@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="74" height="30" viewBox="0 0 74 30" role="img" aria-label="上手">
+  <title>上手</title>
+  <rect x=".5" y=".5" width="73" height="29" rx="6" fill="#142635" stroke="#2e4b5d"/>
+  <g transform="translate(10 7)" fill="none" stroke="#80e1d8" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"><rect x="1" y="2" width="14" height="12" rx="2"/><path d="m4 5 3 3-3 3m5 0h3"/></g>
+  <text x="48" y="20" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',Arial,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" font-weight="600" fill="#f1f7fc">上手</text>
+</svg>

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="74" height="30" viewBox="0 0 74 30" role="img" aria-label="文件">
+  <title>文件</title>
+  <rect x=".5" y=".5" width="73" height="29" rx="6" fill="#142635" stroke="#2e4b5d"/>
+  <g transform="translate(10 7)" fill="none" stroke="#80e1d8" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"><path d="M1 4V3a1 1 0 0 1 1-1h4l1.8 2H14a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1ZM1 6h14"/></g>
+  <text x="48" y="20" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',Arial,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" font-weight="600" fill="#f1f7fc">文件</text>
+</svg>

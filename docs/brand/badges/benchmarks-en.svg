@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="131" height="30" viewBox="0 0 131 30" role="img" aria-label="Benchmarks">
+  <title>Benchmarks</title>
+  <rect x=".5" y=".5" width="130" height="29" rx="6" fill="#142635" stroke="#2e4b5d"/>
+  <g transform="translate(10 7)" fill="none" stroke="#80e1d8" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"><path d="M1.5 13.5h13M3.5 10v1m4.5-6v6m4.5-9v9"/></g>
+  <text x="76.5" y="20" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',Arial,'PingFang SC','Microsoft YaHei',sans-serif" font-size="13" font-weight="600" fill="#f1f7fc">Benchmarks</text>
+</svg>
