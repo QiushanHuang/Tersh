@@ -3149,15 +3149,18 @@ fn run_command_with_cancellation(
     // descendant kept the writers open. Kill/reap the direct process without
     // waiting for arbitrary descendants or their pipe EOF.
     if result.is_err() {
-        terminate_probe_child(&mut child);
-        let cleanup_started = Instant::now();
-        while matches!(child.try_wait(), Ok(None))
-            && cleanup_started.elapsed() < Duration::from_millis(100)
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
+        terminate_probe_child(&mut child).context("terminate probe command")?;
+        reap_probe_child(&mut child)?;
     }
     result
+}
+
+fn reap_probe_child(child: &mut Child) -> Result<()> {
+    // A successful kill request does not guarantee that the exit status is
+    // available yet. Keep the slot until the direct child has been reaped.
+    // Both pipes are closed, so an escaped grandchild cannot delay this wait.
+    child.wait().context("reap terminated probe command")?;
+    Ok(())
 }
 
 trait ProbePipe: Read {
@@ -3276,18 +3279,21 @@ fn configure_probe_command(command: &mut ProcessCommand) {
 #[cfg(not(unix))]
 fn configure_probe_command(_command: &mut ProcessCommand) {}
 
-#[cfg(unix)]
-fn terminate_probe_child(child: &mut Child) {
-    let pid = child.id() as libc::pid_t;
+fn terminate_probe_child(child: &mut Child) -> io::Result<()> {
+    #[cfg(unix)]
     unsafe {
-        let _ = libc::killpg(pid, libc::SIGKILL);
+        // configure_probe_command creates a separate group for this probe.
+        // A shell may already have exited while its descendants hold pipes.
+        let _ = libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
     }
-    let _ = child.kill();
-}
-
-#[cfg(not(unix))]
-fn terminate_probe_child(child: &mut Child) {
-    let _ = child.kill();
+    if let Err(error) = child.kill()
+        && child.try_wait()?.is_none()
+    {
+        // Never start a blocking wait on a still-running command if the OS
+        // rejected the request to terminate it.
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn default_inventory_candidates() -> Vec<PathBuf> {
@@ -3726,6 +3732,21 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delayed_exit_is_reaped_before_releasing_the_probe_slot() {
+        // Model the interval between a termination request and the kernel
+        // publishing the direct child's exit. The old poll budget was 100 ms.
+        let mut child = ProcessCommand::new("sleep").arg("0.18").spawn().unwrap();
+        reap_probe_child(&mut child).unwrap();
+        let reaped = child.try_wait().unwrap().is_some();
+        if !reaped {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(reaped, "cleanup returned before the direct child exited");
     }
 
     #[cfg(unix)]

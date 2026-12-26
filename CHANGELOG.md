@@ -23,6 +23,7 @@
 - Validate observed sources, destination directories and approved conflicts. Do not silently recreate a lost destination. Refuse replacement of the source itself or another Unix hard link to it.
 - Preserve unrelated entries during interrupted directory copies. Check staged content before replacing an existing file and retain incomplete directories containing external changes.
 - Keep log updates consistent across pause, resume, rotation and a search started during the first read.
+- Reap the direct child of a cancelled or timed-out host check before releasing its probe slot, even when its exit status takes longer than 100 ms to arrive.
 
 ## v1.4.0 - 2026-11-20
 
