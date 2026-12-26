@@ -21,14 +21,14 @@
 **Tersh is a terminal file manager and SSH dashboard.** Find the machine running your job, open its working directory and follow the log. The same keys work in a local terminal and over SSH.
 
 <p align="center">
-  <a href="#install" title="Install"><img src="docs/brand/badges/install-en.svg" height="30" alt="Install"></a>
-  <a href="#quick-start" title="Quick start"><img src="docs/brand/badges/start-en.svg" height="30" alt="Start"></a>
-  <a href="#files-and-logs" title="Files and logs"><img src="docs/brand/badges/files-en.svg" height="30" alt="Files"></a>
-  <a href="#jobs-and-recovery" title="Jobs and recovery"><img src="docs/brand/badges/jobs-en.svg" height="30" alt="Jobs"></a>
-  <a href="#ssh-dashboard" title="SSH dashboard"><img src="docs/brand/badges/ssh-en.svg" height="30" alt="SSH"></a>
-  <a href="#keyboard-guide" title="Keyboard guide"><img src="docs/brand/badges/keys-en.svg" height="30" alt="Keys"></a>
-  <a href="#terminal-settings" title="Terminal settings"><img src="docs/brand/badges/settings-en.svg" height="30" alt="Setup"></a>
-  <a href="#release-notes" title="Release notes"><img src="docs/brand/badges/updates-en.svg" height="30" alt="Release"></a>
+  <a href="#install" title="Install"><img src="docs/brand/badges/install-en.svg" height="28" alt="Install"></a>
+  <a href="#quick-start" title="Quick start"><img src="docs/brand/badges/start-en.svg" height="28" alt="Start"></a>
+  <a href="#files-and-logs" title="Files and logs"><img src="docs/brand/badges/files-en.svg" height="28" alt="Files"></a>
+  <a href="#jobs-and-recovery" title="Jobs and recovery"><img src="docs/brand/badges/jobs-en.svg" height="28" alt="Jobs"></a>
+  <a href="#ssh-dashboard" title="SSH dashboard"><img src="docs/brand/badges/ssh-en.svg" height="28" alt="SSH"></a>
+  <a href="#keyboard-guide" title="Keyboard guide"><img src="docs/brand/badges/keys-en.svg" height="28" alt="Keys"></a>
+  <a href="#terminal-settings" title="Terminal settings"><img src="docs/brand/badges/settings-en.svg" height="28" alt="Setup"></a>
+  <a href="#release-notes" title="Release notes"><img src="docs/brand/badges/updates-en.svg" height="28" alt="Release"></a>
 </p>
 
 ### Install
@@ -36,15 +36,15 @@
 Prebuilt packages support **Apple Silicon Macs** and **Linux or WSL on x86-64 and ARM64**.
 
 ```sh
+tersh_src=https://raw.githubusercontent.com/QiushanHuang/Tersh
 curl -fsSL -o install-tersh.sh \
-  https://raw.githubusercontent.com/QiushanHuang/Tersh/v1.5.0/scripts/install-release.sh
-sh install-tersh.sh
-tersh --version
+  "$tersh_src/v1.5.0/scripts/install-release.sh" &&
+  sh install-tersh.sh && tersh --version
 ```
 
 The installer selects the latest stable package and verifies its SHA-256 checksum. On a fresh install it can also apply connection settings for recognized WSL routes.
 
-Already have Tersh? Use `tersh --check-update` to check the version or `tersh --update` to review and install an update.
+Already installed? Run `tersh --check-update` to check the version. To review and install an update, run `tersh --update`.
 
 <p align="left">
   <a href="https://github.com/QiushanHuang/Tersh/releases/latest"><img src="docs/brand/badges/download-en.svg" height="26" alt="Download"></a>
@@ -58,7 +58,8 @@ Already have Tersh? Use `tersh --check-update` to check the version or `tersh --
 With Rust 1.88 or later, run
 
 ```sh
-cargo install --locked --git https://github.com/QiushanHuang/Tersh.git \
+cargo install --locked \
+  --git https://github.com/QiushanHuang/Tersh.git \
   --tag v1.5.0 --bin tersh
 ```
 
@@ -130,7 +131,7 @@ If the source changes, press `r` in the file list and select it again. A new fil
 `tersh --c` shows the local machine even without a host list. For remote hosts, copy the sample inventory to `~/.config/tersh/servers.json` and replace the example addresses. Check the resulting routes before connecting.
 
 ```sh
-tersh --c --list-hosts      # Show aliases and jump routes without probing
+tersh --c --list-hosts      # List routes without probing
 tersh --c                   # Start the dashboard
 ```
 
@@ -226,14 +227,14 @@ For a manual install, download the archive and matching checksum for your platfo
 **Tersh 是一款终端文件管理器，也能查看 SSH 主机状态。** 先找到运行任务的机器，再进入项目目录查看结果、跟随日志。本机和远端工作台使用同一套快捷键。
 
 <p align="center">
-  <a href="#安装" title="安装"><img src="docs/brand/badges/install-zh.svg" height="30" alt="安装"></a>
-  <a href="#快速开始" title="快速开始"><img src="docs/brand/badges/start-zh.svg" height="30" alt="上手"></a>
-  <a href="#文件与日志" title="文件与日志"><img src="docs/brand/badges/files-zh.svg" height="30" alt="文件"></a>
-  <a href="#任务与恢复" title="任务与恢复"><img src="docs/brand/badges/jobs-zh.svg" height="30" alt="任务"></a>
-  <a href="#ssh-设备页" title="SSH 设备页"><img src="docs/brand/badges/ssh-zh.svg" height="30" alt="SSH"></a>
-  <a href="#常用快捷键" title="常用快捷键"><img src="docs/brand/badges/keys-zh.svg" height="30" alt="快捷键"></a>
-  <a href="#终端设置" title="终端设置"><img src="docs/brand/badges/settings-zh.svg" height="30" alt="设置"></a>
-  <a href="#更新说明" title="更新说明"><img src="docs/brand/badges/updates-zh.svg" height="30" alt="更新"></a>
+  <a href="#安装" title="安装"><img src="docs/brand/badges/install-zh.svg" height="28" alt="安装"></a>
+  <a href="#快速开始" title="快速开始"><img src="docs/brand/badges/start-zh.svg" height="28" alt="上手"></a>
+  <a href="#文件与日志" title="文件与日志"><img src="docs/brand/badges/files-zh.svg" height="28" alt="文件"></a>
+  <a href="#任务与恢复" title="任务与恢复"><img src="docs/brand/badges/jobs-zh.svg" height="28" alt="任务"></a>
+  <a href="#ssh-设备页" title="SSH 设备页"><img src="docs/brand/badges/ssh-zh.svg" height="28" alt="SSH"></a>
+  <a href="#常用快捷键" title="常用快捷键"><img src="docs/brand/badges/keys-zh.svg" height="28" alt="快捷键"></a>
+  <a href="#终端设置" title="终端设置"><img src="docs/brand/badges/settings-zh.svg" height="28" alt="设置"></a>
+  <a href="#更新说明" title="更新说明"><img src="docs/brand/badges/updates-zh.svg" height="28" alt="更新"></a>
 </p>
 
 ### 安装
@@ -241,10 +242,10 @@ For a manual install, download the archive and matching checksum for your platfo
 预编译包支持 **Apple Silicon Mac**，以及 **x86-64 和 ARM64 架构的 Linux 与 WSL**。
 
 ```sh
+tersh_src=https://raw.githubusercontent.com/QiushanHuang/Tersh
 curl -fsSL -o install-tersh.sh \
-  https://raw.githubusercontent.com/QiushanHuang/Tersh/v1.5.0/scripts/install-release.sh
-sh install-tersh.sh
-tersh --version
+  "$tersh_src/v1.5.0/scripts/install-release.sh" &&
+  sh install-tersh.sh && tersh --version
 ```
 
 安装脚本会选择最新稳定版并核验 SHA-256。首次安装时，如果识别到特定的 WSL 转发路径，脚本还会应用相应的连接设置。
@@ -263,7 +264,8 @@ tersh --version
 使用 Rust 1.88 或更新版本执行以下命令。
 
 ```sh
-cargo install --locked --git https://github.com/QiushanHuang/Tersh.git \
+cargo install --locked \
+  --git https://github.com/QiushanHuang/Tersh.git \
   --tag v1.5.0 --bin tersh
 ```
 
@@ -335,7 +337,7 @@ tersh --c                   # 打开设备页
 没有设备清单时，`tersh --c` 可以直接查看本机。要添加远端设备，把清单示例复制到 `~/.config/tersh/servers.json`，将示例地址替换为自己的主机和跳板信息。连接前可以先检查实际路径。
 
 ```sh
-tersh --c --list-hosts      # 只列出别名和跳板路径，不发起探测
+tersh --c --list-hosts      # 只查看清单和跳板路径
 tersh --c                   # 启动设备面板
 ```
 
