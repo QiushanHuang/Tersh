@@ -33,7 +33,8 @@ impl KeyState {
             self.context = context.into();
         }
         // Cancellation/emergency commands interrupt any pending chord.
-        if let KeyMatch::Action(action) = map.resolve(context, &[key])
+        if !self.pending.is_empty()
+            && let KeyMatch::Action(action) = map.resolve(context, &[key])
             && matches!(action.as_str(), "cancel" | "force_quit" | "cancel_job")
         {
             self.pending.clear();
@@ -100,22 +101,18 @@ pub fn hint(map: &Keymap, context: &str, action: &str, description: &str) -> Opt
 }
 
 pub fn cancel_label(map: &Keymap, context: &str, compact: bool) -> String {
-    let keys = map
-        .bindings(context)
-        .into_iter()
-        .find(|(id, _)| id == "cancel")
-        .map(|(_, keys)| keys)
-        .unwrap_or_default();
     if compact {
-        keys.iter()
-            .find(|key| key.as_str() == "Ctrl+g")
-            .or(keys.first())
-            .map(|key| short_key(key))
-            .unwrap_or_else(|| "unbound".into())
+        let mut keys = map.labels_for(context, "cancel");
+        let first = keys.next();
+        if first == Some("Ctrl+g") || keys.any(|key| key == "Ctrl+g") {
+            "^G".into()
+        } else {
+            first.map(short_key).unwrap_or_else(|| "unbound".into())
+        }
     } else {
-        keys.iter()
+        map.labels_for(context, "cancel")
             .take(2)
-            .map(|key| short_key(key))
+            .map(short_key)
             .collect::<Vec<_>>()
             .join("/")
     }
@@ -134,7 +131,7 @@ pub fn help_lines(map: &Keymap, context: &str) -> Vec<String> {
             if group == "Actions" {
                 format!("{keys}: {}", action.replace('_', " "))
             } else {
-                format!("{keys}: {} — {description}", action.replace('_', " "))
+                format!("{keys}: {} - {description}", action.replace('_', " "))
             }
         })
         .collect()

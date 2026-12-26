@@ -1,7 +1,13 @@
 use crate::{
-    fs_core::{FileEntry, FileKind, read_dir_entries_with_diagnostics},
-    fs_ops::{destination_for_paste, rename_path, validate_file_name},
-    preview::{Preview, PreviewKind, preview_file},
+    fs_core::{FileEntry, FileKind},
+    fs_ops::{
+        FileIdentity, capture_path_identity, destination_for_paste, ensure_path_identity,
+        ensure_same_object, rename_path, validate_file_name,
+    },
+    input::Input,
+    listing::{Listing, MarkMetadata, Selection, read_listing},
+    preview::{Preview, PreviewKind, PreviewSignature, PreviewSource},
+    viewport::{Anchor, Viewport},
 };
 use anyhow::{Context, Result};
 use crossterm::{
@@ -11,18 +17,18 @@ use crossterm::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
-    collections::hash_map::DefaultHasher,
     collections::{BTreeSet, VecDeque},
     ffi::{CStr, CString, OsStr, OsString},
     fs,
-    hash::{Hash, Hasher},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Command as ProcessCommand,
-    time::{Duration, Instant, SystemTime},
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
-const PREVIEW_SIGNATURE_HASH_LIMIT: u64 = (2 * 1024 * 1024) + 1;
+mod transfer_check;
+
 const PREVIEW_CACHE_LIMIT: usize = 32;
 const PREVIEW_CACHE_BYTES_LIMIT: usize = 4 * 1024 * 1024;
 const PREVIEW_CACHE_ENTRY_BYTES_LIMIT: usize = 512 * 1024;
@@ -42,6 +48,7 @@ pub enum Mode {
     MoveTo,
     ConfirmTrash,
     ConfirmDelete,
+    CheckingTransfer,
     Conflict,
     Message,
     Jobs,
@@ -91,6 +98,12 @@ pub enum Command {
     Quit,
     ForceQuit,
     Input(char),
+    CursorLeft,
+    CursorRight,
+    LineStart,
+    LineEnd,
+    DeleteForward,
+    ClearBeforeCursor,
     Edit,
     Backspace,
     Submit,
@@ -131,7 +144,9 @@ command_actions! {
     CopyTo=>"copy_to", MoveTo=>"move_to", Rename=>"rename", Trash=>"trash", PermanentDelete=>"permanent_delete", Refresh=>"refresh",
     OpenHelp=>"open_help", PreviewSearchNext=>"preview_search_next", PreviewSearchPrev=>"preview_search_prev",
     CycleSort=>"cycle_sort", ReverseSort=>"reverse_sort", Cancel=>"cancel", Quit=>"quit", ForceQuit=>"force_quit",
-    Edit=>"edit", Backspace=>"backspace", Submit=>"submit", OpenActions=>"open_actions", OpenJobs=>"open_jobs",
+    Edit=>"edit", Backspace=>"backspace", Submit=>"submit",
+    CursorLeft=>"cursor_left", CursorRight=>"cursor_right", LineStart=>"line_start", LineEnd=>"line_end",
+    DeleteForward=>"delete_forward", ClearBeforeCursor=>"clear_before_cursor", OpenActions=>"open_actions", OpenJobs=>"open_jobs",
     CancelJob=>"cancel_job", OpenTrash=>"open_trash", RestoreTrash=>"restore", RefreshTrash=>"refresh_trash",
     OpenPlaces=>"open_places", PinPlace=>"pin_place", RemovePlace=>"remove_place", ClearRecent=>"clear_recent",
     PreviousJob=>"previous_job", NextJob=>"next_job", ToggleJobFilter=>"toggle_job_filter", RetryJob=>"retry_job", ExportJob=>"export_job",
@@ -149,7 +164,9 @@ pub enum SortKey {
 pub struct App {
     keymap: std::sync::Arc<crate::keymap::Keymap>,
     key_state: crate::bindings::KeyState,
-    help_offset: usize,
+    pub(crate) page_layout: std::cell::RefCell<crate::ui::PageLayout>,
+    help_offset: std::cell::Cell<usize>,
+    overlay_max: std::cell::Cell<usize>,
     help_context: String,
     active_job: Option<crate::jobs::JobHandle>,
     job_progress: Option<crate::jobs::JobProgress>,
@@ -164,16 +181,17 @@ pub struct App {
     actions: Option<crate::actions::ActionMenu<Command>>,
     cwd: PathBuf,
     work_root: PathBuf,
-    all_entries: Vec<FileEntry>,
-    entries: Vec<FileEntry>,
+    entries: Listing,
     cursor: usize,
     file_page_rows: std::cell::Cell<usize>,
     file_first_row: std::cell::Cell<usize>,
     filter_origin: Option<OsString>,
-    selected: BTreeSet<PathBuf>,
+    selected: Selection,
     transfer_buffer: Option<TransferBuffer>,
-    preview: Preview,
-    preview_offset: usize,
+    preview: Arc<Preview>,
+    inline_preview: bool,
+    preview_anchor: Anchor,
+    viewport: std::cell::Cell<Viewport>,
     preview_search_query: String,
     preview_search_matches: Vec<usize>,
     preview_search_index: Option<usize>,
@@ -182,7 +200,7 @@ pub struct App {
     terminal_output: TerminalOutput,
     show_hidden: bool,
     filter: String,
-    input: String,
+    input: Input,
     logs: Vec<String>,
     pending_g: bool,
     pending_y: bool,
@@ -201,7 +219,8 @@ pub struct App {
     job_history: crate::job_history::JobHistory,
     history_index: usize,
     job_failures_only: bool,
-    active_request: Option<crate::jobs::JobRequest>,
+    active_request: Option<Arc<crate::jobs::JobRequest>>,
+    wake: crate::wakeup::Wake,
     active_started: Option<Instant>,
     structured_preview: bool,
     inspector_visible: bool,
@@ -211,6 +230,7 @@ pub struct App {
     place_navigation: bool,
     export_job_id: Option<u64>,
     pending_file_operation: Option<PendingFileOperation>,
+    checks: transfer_check::Checks,
     pending_rename: Option<BufferedPath>,
     pending_direct_targets: Option<Vec<BufferedPath>>,
     pending_destructive_targets: Option<Vec<BufferedPath>>,
@@ -230,7 +250,7 @@ enum TransferKind {
 #[derive(Debug, Clone)]
 struct TransferBuffer {
     kind: TransferKind,
-    paths: Vec<BufferedPath>,
+    paths: Arc<Vec<BufferedPath>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,8 +262,9 @@ enum FileOperationSource {
 #[derive(Debug, Clone)]
 struct PendingFileOperation {
     kind: TransferKind,
-    paths: Vec<BufferedPath>,
+    paths: Arc<Vec<BufferedPath>>,
     destination: PathBuf,
+    directory: FileIdentity,
     source: FileOperationSource,
     allow_replace: bool,
     approved_conflicts: Vec<BufferedPath>,
@@ -252,83 +273,41 @@ struct PendingFileOperation {
 #[derive(Debug, Clone)]
 struct BufferedPath {
     path: PathBuf,
-    identity: PathIdentity,
+    identity: Option<FileIdentity>,
 }
 
 impl BufferedPath {
     fn new(path: PathBuf) -> Result<Self> {
         let identity = capture_path_identity(&path)?;
-        Ok(Self { path, identity })
+        Ok(Self {
+            path,
+            identity: Some(identity),
+        })
     }
 
-    fn from_entry(entry: &FileEntry) -> Self {
+    fn observed(path: &Path, item: MarkMetadata) -> Self {
+        // Non-Unix listings and synthetic fixtures have no device/inode.
+        // Preserve the direct capture path there, failing closed if it fails.
+        let identity = FileIdentity::from_mark(item).or_else(|| capture_path_identity(path).ok());
         Self {
-            path: entry.path.clone(),
-            identity: PathIdentity::from_entry(entry),
+            path: path.to_owned(),
+            identity,
         }
+    }
+
+    fn find<'a>(ordered: &'a [Self], path: &Path) -> Option<&'a Self> {
+        let i = ordered.partition_point(|item| item.path.as_path() < path);
+        ordered.get(i).filter(|item| item.path == path)
     }
 
     fn ensure_current(&self) -> Result<()> {
-        ensure_path_identity(&self.path, &self.identity)
+        ensure_path_identity(
+            &self.path,
+            self.identity
+                .as_ref()
+                .context("source identity unavailable")?,
+        )
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PathIdentity {
-    synthetic: bool,
-    is_dir: bool,
-    is_file: bool,
-    is_symlink: bool,
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl PathIdentity {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-
-        Self {
-            synthetic: false,
-            is_dir: metadata.is_dir(),
-            is_file: metadata.is_file(),
-            is_symlink: metadata.file_type().is_symlink(),
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            dev: metadata.dev(),
-            #[cfg(unix)]
-            ino: metadata.ino(),
-        }
-    }
-
-    fn from_entry(entry: &FileEntry) -> Self {
-        Self {
-            synthetic: true,
-            is_dir: entry.kind == FileKind::Directory,
-            is_file: entry.kind == FileKind::File,
-            is_symlink: entry.kind == FileKind::Symlink,
-            len: entry.size,
-            modified: entry.modified,
-            #[cfg(unix)]
-            dev: 0,
-            #[cfg(unix)]
-            ino: 0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PreviewSignature {
-    len: u64,
-    modified: Option<SystemTime>,
-    kind: FileKind,
-    symlink_target: Option<PathBuf>,
-    sample_hash: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -336,7 +315,7 @@ struct CachedPreview {
     structured: bool,
     path: PathBuf,
     signature: PreviewSignature,
-    preview: Preview,
+    preview: Arc<Preview>,
     estimated_bytes: usize,
 }
 
@@ -359,7 +338,8 @@ enum DirectoryRead {
 
 struct LoadedDirectory {
     location: InitialLocation,
-    listing: crate::fs_core::DirectoryEntries,
+    listing: Listing,
+    skipped: usize,
 }
 
 enum DirectoryResult {
@@ -371,14 +351,15 @@ struct PreviewRead {
     structured: bool,
     path: PathBuf,
     signature: Option<PreviewSignature>,
-    cached: Option<Preview>,
+    cached: Option<Arc<Preview>>,
+    show_hidden: bool,
 }
 
 struct LoadedPreview {
     structured: bool,
     path: PathBuf,
     signature: Option<PreviewSignature>,
-    preview: Preview,
+    preview: Arc<Preview>,
 }
 
 #[derive(Debug, Clone)]
@@ -389,6 +370,7 @@ struct PendingDirectory {
     navigation: bool,
     focus: Option<OsString>,
     goto_input: Option<String>,
+    applied_filter: Option<String>,
 }
 
 #[derive(Debug)]
@@ -400,12 +382,19 @@ struct AsyncReads {
     pending_directory: Option<PendingDirectory>,
     pending_preview: Option<(Instant, PathBuf)>,
     preview_loading: bool,
+    last_read_started: Instant,
     trash_loading: bool,
     root_initialized: bool,
     trash_after_directory: bool,
 }
 
 impl AsyncReads {
+    fn in_flight(&self) -> bool {
+        self.pending_directory.is_some()
+            || self.trash_loading
+            || (self.preview_loading && self.pending_preview.is_none())
+    }
+
     fn new() -> Result<Self> {
         Self::with_handlers(read_directory, read_preview)
     }
@@ -422,6 +411,7 @@ impl AsyncReads {
             pending_directory: None,
             pending_preview: None,
             preview_loading: false,
+            last_read_started: Instant::now(),
             trash_loading: false,
             root_initialized: false,
             trash_after_directory: false,
@@ -467,9 +457,12 @@ fn read_directory(request: DirectoryRead) -> DirectoryResult {
                         show_hidden,
                     }
                 };
-                let listing =
-                    read_dir_entries_with_diagnostics(&location.cwd, location.show_hidden, "")?;
-                Ok(LoadedDirectory { location, listing })
+                let (listing, skipped) = read_listing(&location.cwd, location.show_hidden)?;
+                Ok(LoadedDirectory {
+                    location,
+                    listing,
+                    skipped,
+                })
             })();
             DirectoryResult::Location(result.map_err(|error| format!("{error:#}")))
         }
@@ -477,25 +470,25 @@ fn read_directory(request: DirectoryRead) -> DirectoryResult {
 }
 
 fn read_preview(request: PreviewRead) -> LoadedPreview {
-    let signature = preview_signature(&request.path);
+    let source = PreviewSource::read(&request.path, request.structured, Some(request.show_hidden));
+    let signature = source.as_ref().ok().and_then(PreviewSource::signature);
     let preview = if signature.is_some()
         && signature == request.signature
         && let Some(cached) = request.cached
     {
         cached
     } else {
-        (if request.structured {
-            crate::preview::preview_file_structured(&request.path)
-        } else {
-            preview_file(&request.path)
-        })
-        .unwrap_or_else(|error| {
-            Preview::message(
-                request.path.clone(),
-                PreviewKind::Error,
-                crate::fs_core::escape_display(&error.to_string()),
-            )
-        })
+        Arc::new(
+            source
+                .and_then(|source| source.render(&request.path))
+                .unwrap_or_else(|error| {
+                    Preview::message(
+                        request.path.clone(),
+                        PreviewKind::Error,
+                        crate::fs_core::escape_display(&error.to_string()),
+                    )
+                }),
+        )
     };
     LoadedPreview {
         structured: request.structured,
@@ -539,6 +532,15 @@ fn resolve_initial_location(path: &Path) -> Result<InitialLocation> {
         open_preview: metadata.file_type().is_file(),
         show_hidden,
     })
+}
+
+/// Whether another already-buffered key may share this frame. The event
+/// order is unchanged, and actions and confirmation screens form boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyFrame {
+    Unchanged,
+    Batch,
+    Boundary,
 }
 
 impl App {
@@ -603,6 +605,40 @@ impl App {
         }
     }
 
+    /// None allows a blocking event read: keyboard input and terminal resizes
+    /// wake it directly. Only pending background work needs a timeout.
+    fn next_wake(&self, now: Instant, updating: bool) -> Option<Duration> {
+        let read = self.readers.as_ref().and_then(|r| {
+            if r.in_flight() {
+                // Short local work typically finishes on the first wait. Do not
+                // spin at interactive rates while a mounted filesystem stalls.
+                let elapsed = now.saturating_duration_since(r.last_read_started);
+                Some(self.wake.completion_timeout(Duration::from_millis(
+                    match elapsed.as_millis() {
+                        0..=30 => 8,
+                        31..=250 => 16,
+                        251..=1000 => 32,
+                        _ => 100,
+                    },
+                )))
+            } else {
+                r.pending_preview
+                    .as_ref()
+                    .map(|(at, _)| at.saturating_duration_since(now))
+            }
+        });
+        [
+            read,
+            self.log_session.as_ref().and_then(|log| log.next_wake(now)),
+            self.places.next_save(now),
+            self.job_active().then_some(Duration::from_millis(100)),
+            updating.then(|| self.wake.completion_timeout(Duration::from_millis(250))),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     pub fn navigation_error(&self) -> Option<&str> {
         self.navigation_error.as_deref()
     }
@@ -636,10 +672,14 @@ impl App {
                                 if pending.navigation {
                                     self.filter.clear();
                                     self.selected.clear();
+                                    self.cursor = 0;
+                                    self.file_first_row.set(0);
                                 }
-                                self.all_entries = loaded.listing.entries;
-                                self.sort_all_entries();
-                                self.refresh_visible_entries();
+                                let filtered = pending.applied_filter.is_some();
+                                if let Some(query) = pending.applied_filter {
+                                    self.filter = query;
+                                }
+                                self.accept_listing(loaded.listing);
                                 let focus = pending
                                     .focus
                                     .or(loaded.location.focus_name)
@@ -652,24 +692,27 @@ impl App {
                                     self.input.clear();
                                 }
                                 if loaded.location.open_preview
+                                    && !filtered
+                                    && self.mode == Mode::Normal
                                     && self
                                         .focused()
                                         .is_some_and(|entry| entry.kind == FileKind::File)
                                 {
                                     self.mode = Mode::Preview;
+                                    self.update_preview();
                                 }
                                 if !self.log_active() {
-                                    self.preview_offset = 0;
+                                    self.preview_anchor = Anchor::default();
                                 }
                                 self.navigation_error = None;
                                 if pending.navigation || pending.initial {
                                     self.record_place();
                                 }
                                 self.place_navigation = false;
-                                if loaded.listing.skipped > 0 {
+                                if loaded.skipped > 0 {
                                     self.log(format!(
                                         "skipped {} unreadable item(s)",
-                                        loaded.listing.skipped
+                                        loaded.skipped
                                     ));
                                 }
                             }
@@ -690,10 +733,17 @@ impl App {
                                         self.input.clear();
                                     } else {
                                         self.mode = Mode::Goto;
-                                        self.input = input;
+                                        if self.input.text() != input {
+                                            self.input.set(input);
+                                        }
                                     }
                                 }
                                 self.place_navigation = false;
+                                if self.mode == Mode::Filter {
+                                    // The active query was entered while rows were hidden.
+                                    // Reapply it to this directory if navigation failed.
+                                    self.refresh_visible_entries();
+                                }
                                 self.update_preview();
                             }
                         }
@@ -723,23 +773,9 @@ impl App {
             self.readers.as_mut().unwrap().preview_loading = false;
             self.cache_loaded_preview(&loaded);
             self.preview = loaded.preview;
-            self.preview_offset = self
-                .preview_offset
-                .min(self.preview.lines.len().saturating_sub(1));
-            // Recompute search against the newly verified contents, never old rows.
-            if !self.preview_search_query.is_empty() {
-                let query = self.preview_search_query.to_lowercase();
-                self.preview_search_matches = self
-                    .preview
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, line)| {
-                        line.to_lowercase().contains(&query).then_some(index)
-                    })
-                    .collect();
-                self.preview_search_index = (!self.preview_search_matches.is_empty()).then_some(0);
-            }
+            // preview_top fits the anchor to the current viewport. Retain End
+            // across a late response so a subsequent resize stays at the tail.
+            self.reindex_search(true);
             changed = true;
         }
         let ready = self
@@ -756,13 +792,15 @@ impl App {
                 .preview_cache
                 .iter()
                 .find(|cached| cached.path == path && cached.structured == self.structured_preview);
+            readers.last_read_started = Instant::now();
             readers.preview.submit(
                 readers.preview_generation,
                 PreviewRead {
                     structured: self.structured_preview,
                     path,
                     signature: cached.map(|cached| cached.signature.clone()),
-                    cached: cached.map(|cached| cached.preview.clone()),
+                    cached: cached.map(|cached| Arc::clone(&cached.preview)),
+                    show_hidden: self.show_hidden,
                 },
             );
         }
@@ -773,7 +811,10 @@ impl App {
         self.preview_cache
             .retain(|cached| cached.path != loaded.path);
         if let Some(signature) = &loaded.signature
-            && loaded.preview.kind != PreviewKind::Error
+            && !matches!(
+                loaded.preview.kind,
+                PreviewKind::Error | PreviewKind::Directory
+            )
         {
             let estimated_bytes = preview_cache_bytes(&loaded.preview);
             if estimated_bytes <= PREVIEW_CACHE_ENTRY_BYTES_LIMIT {
@@ -818,6 +859,7 @@ impl App {
         if navigation {
             self.remember_cursor();
         }
+        self.invalidate_file_actions();
         let readers = self.readers.as_mut().expect("asynchronous readers");
         readers.directory_generation = readers.directory_generation.wrapping_add(1);
         readers.preview_generation = readers.preview_generation.wrapping_add(1);
@@ -825,7 +867,17 @@ impl App {
         readers.pending_preview = None;
         readers.preview_loading = false;
         readers.trash_loading = false;
+        // A completed job can resubmit the in-flight read. Carry the new
+        // filter only for that same destination, never back to the old rows.
+        let applied_filter = readers
+            .pending_directory
+            .as_mut()
+            .filter(|old| {
+                old.path == path && old.goto_input == goto_input && old.navigation == navigation
+            })
+            .and_then(|old| old.applied_filter.take());
         readers.pending_directory = Some(PendingDirectory {
+            applied_filter,
             generation: readers.directory_generation,
             path: path.clone(),
             initial,
@@ -833,6 +885,7 @@ impl App {
             focus,
             goto_input: goto_input.clone(),
         });
+        readers.last_read_started = Instant::now();
         readers.directory.submit(
             readers.directory_generation,
             DirectoryRead::Location {
@@ -843,8 +896,12 @@ impl App {
             },
         );
         if !self.log_active() {
-            self.preview =
-                Preview::message(self.cwd.clone(), PreviewKind::Empty, "Loading directory");
+            self.invalidate_matches();
+            self.preview = Arc::new(Preview::message(
+                self.cwd.clone(),
+                PreviewKind::Empty,
+                "Loading directory",
+            ));
         }
         self.navigation_error = None;
     }
@@ -897,6 +954,7 @@ impl App {
         self.places.is_enabled()
     }
     pub fn set_places(&mut self, places: crate::places::Places) {
+        self.save_recent_places();
         self.places = places;
     }
     pub fn set_place_scope(&mut self, host: String, identity: String) {
@@ -968,12 +1026,46 @@ impl App {
         self.active_started.map(|at| at.elapsed())
     }
 
+    fn place_error(&mut self, message: String) {
+        if self.mode == Mode::Places {
+            self.navigation_error = Some(message.clone());
+        }
+        self.log(message);
+    }
+
+    fn save_recent_places(&mut self) {
+        if let Err(error) = self.places.flush() {
+            self.place_error(format!("Place not saved: {error:#}"));
+        }
+    }
+
     fn record_place(&mut self) {
+        // A directory can arrive after the user has opened Places and moved
+        // the cursor. Keep Enter attached to that path across a reorder or a
+        // failed commit, even though it may now occupy a different row.
+        let active = self.mode == Mode::Places;
+        let focus = if active {
+            self.places_entries()
+                .get(self.places_cursor)
+                .map(|p| p.path.clone())
+        } else {
+            None
+        };
         if let Err(error) = self
             .places
             .visit(&self.place_scope.0, &self.place_scope.1, &self.cwd)
         {
-            self.log(format!("place was not saved: {error:#}"));
+            self.place_error(format!("Place not saved: {error:#}"));
+        }
+        if active {
+            self.save_recent_places();
+            if let Some(path) = focus {
+                self.places_cursor = self
+                    .places_entries()
+                    .iter()
+                    .position(|p| p.path == path)
+                    .unwrap_or(0);
+            }
         }
     }
 
@@ -995,7 +1087,7 @@ impl App {
                 } else {
                     "saved places are disabled"
                 }),
-                Err(error) => self.log(format!("pin failed: {error:#}")),
+                Err(error) => self.place_error(format!("pin failed: {error:#}")),
             }
             if self.mode == Mode::Places {
                 self.places_cursor = self
@@ -1016,7 +1108,7 @@ impl App {
                 self.places
                     .remove(&self.place_scope.0, &self.place_scope.1, &place.path)
             {
-                self.log(format!("remove place failed: {error:#}"));
+                self.place_error(format!("remove place failed: {error:#}"));
             } else {
                 self.log("saved location removed; files unchanged");
             }
@@ -1031,7 +1123,7 @@ impl App {
             .places
             .clear_recent(&self.place_scope.0, &self.place_scope.1)
         {
-            self.log(format!("clear recent failed: {error:#}"));
+            self.place_error(format!("clear recent failed: {error:#}"));
         } else {
             self.log("recent locations cleared; pinned locations retained");
         }
@@ -1045,7 +1137,7 @@ impl App {
             return;
         };
         self.place_navigation = true;
-        self.input = place.path.to_string_lossy().into_owned();
+        self.input.set(place.path.to_string_lossy().into_owned());
         self.mode = Mode::Goto;
         self.submit_goto();
         if self.readers.is_none() && self.navigation_error.is_some() {
@@ -1076,7 +1168,8 @@ impl App {
             session.reopen(path.clone());
             Ok(())
         } else {
-            create(path.clone()).map(|session| {
+            create(path.clone()).map(|mut session| {
+                session.set_wake(self.wake.clone());
                 self.log_session = Some(session);
             })
         };
@@ -1094,10 +1187,13 @@ impl App {
                     readers.preview_loading = false;
                 }
                 self.mode = Mode::Log;
-                self.preview =
-                    Preview::message(path, PreviewKind::Text, "Loading bounded log tail");
+                self.preview = Arc::new(Preview::message(
+                    path,
+                    PreviewKind::Text,
+                    "Loading bounded log tail",
+                ));
                 self.clear_preview_search();
-                self.preview_offset = 0;
+                self.preview_anchor = Anchor::default();
             }
             Err(error) => self.log(format!("cannot start log reader: {error}")),
         }
@@ -1109,12 +1205,12 @@ impl App {
         }
         self.mode = self.log_return_mode;
         self.clear_preview_search();
-        self.preview_offset = 0;
+        self.preview_anchor = Anchor::default();
         self.update_preview();
     }
 
     fn pause_log(&mut self) {
-        self.preview_offset = self.preview_offset();
+        self.preview_anchor = Anchor::line(self.preview_offset());
         if let Some(session) = &mut self.log_session {
             session.set_paused(true);
         }
@@ -1124,7 +1220,7 @@ impl App {
         if !self.log_active() {
             return;
         }
-        self.preview_offset = self.preview_offset();
+        self.preview_anchor = Anchor::line(self.preview_offset());
         if let Some(session) = &mut self.log_session {
             let paused = !session.paused();
             session.set_paused(paused);
@@ -1138,38 +1234,18 @@ impl App {
         let Some(session) = &mut self.log_session else {
             return false;
         };
+        let first = session.snapshot().is_none();
         let changed = session.poll();
         if changed && let Some(snapshot) = session.snapshot() {
-            self.preview = Preview {
-                path: session.path().to_path_buf(),
-                kind: PreviewKind::Text,
-                lines: snapshot.lines.clone(),
-                truncated: snapshot.truncated,
-            };
-            if !session.paused() {
-                self.preview_offset = self.preview.lines.len().saturating_sub(1);
+            let preview = Arc::make_mut(&mut self.preview);
+            debug_assert_eq!(preview.path, session.path());
+            preview.lines.clone_from(&snapshot.lines);
+            preview.truncated = snapshot.truncated;
+            if first || !session.paused() {
+                self.preview_anchor = Anchor::line(usize::MAX);
             }
-            if !self.preview_search_query.is_empty() {
-                let query = self.preview_search_query.to_lowercase();
-                self.preview_search_matches = self
-                    .preview
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, line)| {
-                        line.to_lowercase().contains(&query).then_some(index)
-                    })
-                    .collect();
-                self.preview_search_index = if self.preview_search_matches.is_empty() {
-                    None
-                } else {
-                    Some(
-                        self.preview_search_index
-                            .unwrap_or(0)
-                            .min(self.preview_search_matches.len() - 1),
-                    )
-                };
-            }
+            let seek = first && session.paused();
+            self.reindex_search(seek);
         }
         changed
     }
@@ -1212,18 +1288,17 @@ impl App {
                     self.log("retry destination unavailable");
                     return;
                 };
-                self.start_file_operation(PendingFileOperation {
-                    kind: if matches!(request.kind, crate::jobs::JobKind::Copy { .. }) {
-                        TransferKind::Copy
-                    } else {
-                        TransferKind::Cut
-                    },
-                    paths: sources,
+                let kind = if matches!(request.kind, crate::jobs::JobKind::Copy { .. }) {
+                    TransferKind::Copy
+                } else {
+                    TransferKind::Cut
+                };
+                self.start_file_operation(
+                    kind,
+                    Arc::new(sources),
                     destination,
-                    source: FileOperationSource::Direct,
-                    allow_replace: matches!(request.kind, crate::jobs::JobKind::Copy { .. }),
-                    approved_conflicts: Vec::new(),
-                });
+                    FileOperationSource::Direct,
+                );
             }
             crate::jobs::JobKind::Delete | crate::jobs::JobKind::Trash => {
                 self.pending_destructive_targets = Some(sources);
@@ -1236,7 +1311,7 @@ impl App {
             }
             crate::jobs::JobKind::Restore => {
                 // Every receipt remains checked by the existing Restore job engine.
-                self.start_checked_job(request, sources, Vec::new());
+                self.start_checked_job(request, sources, Vec::new(), None);
             }
         }
     }
@@ -1245,7 +1320,7 @@ impl App {
         let Some(id) = self.export_job_id else {
             return;
         };
-        let path = expand_path(&self.input);
+        let path = expand_path(self.input.text());
         let path = if path.is_absolute() {
             path
         } else {
@@ -1302,7 +1377,9 @@ impl App {
         Self {
             keymap: std::sync::Arc::new(crate::keymap::Keymap::default()),
             key_state: crate::bindings::KeyState::default(),
-            help_offset: 0,
+            page_layout: Default::default(),
+            help_offset: std::cell::Cell::new(0),
+            overlay_max: std::cell::Cell::new(usize::MAX),
             help_context: "files".into(),
             active_job: None,
             job_progress: None,
@@ -1317,16 +1394,21 @@ impl App {
             actions: None,
             work_root: initial.cwd.clone(),
             cwd: initial.cwd,
-            all_entries: Vec::new(),
-            entries: Vec::new(),
+            entries: Listing::default(),
             cursor: 0,
             file_page_rows: std::cell::Cell::new(10),
             file_first_row: std::cell::Cell::new(0),
             filter_origin: None,
-            selected: BTreeSet::new(),
+            selected: Selection::default(),
             transfer_buffer: None,
-            preview: Preview::message(PathBuf::new(), PreviewKind::Empty, "No file selected"),
-            preview_offset: 0,
+            preview: Arc::new(Preview::message(
+                PathBuf::new(),
+                PreviewKind::Empty,
+                "No file selected",
+            )),
+            inline_preview: true,
+            preview_anchor: Anchor::default(),
+            viewport: std::cell::Cell::default(),
             preview_search_query: String::new(),
             preview_search_matches: Vec::new(),
             preview_search_index: None,
@@ -1335,7 +1417,7 @@ impl App {
             terminal_output,
             show_hidden: initial.show_hidden,
             filter: String::new(),
-            input: String::new(),
+            input: Input::default(),
             logs: Vec::new(),
             pending_g: false,
             pending_y: false,
@@ -1355,6 +1437,7 @@ impl App {
             history_index: 0,
             job_failures_only: false,
             active_request: None,
+            wake: Default::default(),
             active_started: None,
             structured_preview: false,
             inspector_visible: true,
@@ -1364,6 +1447,7 @@ impl App {
             place_navigation: false,
             export_job_id: None,
             pending_file_operation: None,
+            checks: Default::default(),
             pending_rename: None,
             pending_direct_targets: None,
             pending_destructive_targets: None,
@@ -1400,7 +1484,9 @@ impl App {
             work_root: cwd.clone(),
             keymap: std::sync::Arc::new(crate::keymap::Keymap::default()),
             key_state: crate::bindings::KeyState::default(),
-            help_offset: 0,
+            page_layout: Default::default(),
+            help_offset: std::cell::Cell::new(0),
+            overlay_max: std::cell::Cell::new(usize::MAX),
             help_context: "files".into(),
             active_job: None,
             job_progress: None,
@@ -1414,21 +1500,22 @@ impl App {
             restore_pending: None,
             actions: None,
             cwd,
-            all_entries: entries.clone(),
-            entries,
+            entries: Listing::new(entries),
             cursor: 0,
             file_page_rows: std::cell::Cell::new(10),
             file_first_row: std::cell::Cell::new(0),
             filter_origin: None,
-            selected: BTreeSet::new(),
+            selected: Selection::default(),
             transfer_buffer: None,
-            preview: Preview {
+            preview: Arc::new(Preview {
                 path: PathBuf::from("/tmp/tersh-test/README.md"),
                 kind: PreviewKind::Text,
                 lines: vec!["   1  # tersh".to_string(), "   2  preview".to_string()],
                 truncated: false,
-            },
-            preview_offset: 0,
+            }),
+            inline_preview: true,
+            preview_anchor: Anchor::default(),
+            viewport: std::cell::Cell::default(),
             preview_search_query: String::new(),
             preview_search_matches: Vec::new(),
             preview_search_index: None,
@@ -1437,7 +1524,7 @@ impl App {
             terminal_output: TerminalOutput::Stdout,
             show_hidden: false,
             filter: String::new(),
-            input: String::new(),
+            input: Input::default(),
             logs: vec!["ready".to_string()],
             pending_g: false,
             pending_y: false,
@@ -1457,6 +1544,7 @@ impl App {
             history_index: 0,
             job_failures_only: false,
             active_request: None,
+            wake: Default::default(),
             active_started: None,
             structured_preview: false,
             inspector_visible: true,
@@ -1466,6 +1554,7 @@ impl App {
             place_navigation: false,
             export_job_id: None,
             pending_file_operation: None,
+            checks: Default::default(),
             pending_rename: None,
             pending_direct_targets: None,
             pending_destructive_targets: None,
@@ -1473,6 +1562,10 @@ impl App {
     }
 
     pub fn apply(&mut self, command: Command) {
+        if self.mode == Mode::CheckingTransfer {
+            self.handle_command(command);
+            return;
+        }
         if self.directory_loading() && matches!(command, Command::Trash | Command::PermanentDelete)
         {
             return;
@@ -1490,8 +1583,8 @@ impl App {
             Command::ForceQuit => self.request_quit(),
             Command::OpenFilter => {
                 self.filter_origin = self.focused().map(|entry| entry.raw_name.clone());
+                self.input.set(self.filter().to_owned());
                 self.mode = Mode::Filter;
-                self.input = self.filter.clone();
             }
             Command::OpenGoto => {
                 self.cancel_pending_goto();
@@ -1501,7 +1594,7 @@ impl App {
             }
             Command::OpenHelp => {
                 self.help_context = self.key_context().into();
-                self.help_offset = 0;
+                self.help_offset.set(0);
                 self.mode = Mode::Help;
             }
             Command::Trash => {
@@ -1515,6 +1608,22 @@ impl App {
     }
 
     pub fn handle_command(&mut self, command: Command) {
+        if self.mode == Mode::CheckingTransfer {
+            if matches!(
+                command,
+                Command::Cancel | Command::CancelJob | Command::Quit | Command::ForceQuit
+            ) {
+                self.checks.cancel();
+                self.reset_check_input();
+                self.mode = Mode::Normal;
+                self.input.clear();
+                self.log("Check cancelled. No files changed.");
+                if matches!(command, Command::ForceQuit) {
+                    self.request_quit();
+                }
+            }
+            return;
+        }
         if self.log_active()
             && matches!(
                 command,
@@ -1552,15 +1661,15 @@ impl App {
                     | Command::Cut
                     | Command::ToggleSelect
                     | Command::SelectAll
-            ) || (initial
-                && matches!(
-                    command,
-                    Command::Parent
-                        | Command::PinPlace
-                        | Command::Submit
-                        | Command::OpenTrash
-                        | Command::RefreshTrash
-                ))
+            ) || (initial && command == Command::Submit && self.mode != Mode::Filter)
+                || (initial
+                    && matches!(
+                        command,
+                        Command::Parent
+                            | Command::PinPlace
+                            | Command::OpenTrash
+                            | Command::RefreshTrash
+                    ))
             {
                 self.log(
                     "directory loading; wait for current rows before selecting or changing files",
@@ -1631,22 +1740,23 @@ impl App {
         if matches!(self.mode, Mode::Help | Mode::Jobs) {
             match command {
                 Command::Down | Command::HalfDown => {
-                    self.help_offset = self
-                        .help_offset
-                        .saturating_add(1)
-                        .min(self.overlay_line_count().saturating_sub(1));
+                    self.help_offset.set(
+                        self.help_offset()
+                            .saturating_add(1)
+                            .min(self.overlay_max.get()),
+                    );
                     return;
                 }
                 Command::Up | Command::HalfUp => {
-                    self.help_offset = self.help_offset.saturating_sub(1);
+                    self.help_offset.set(self.help_offset().saturating_sub(1));
                     return;
                 }
                 Command::First => {
-                    self.help_offset = 0;
+                    self.help_offset.set(0);
                     return;
                 }
                 Command::Last => {
-                    self.help_offset = self.overlay_line_count().saturating_sub(1);
+                    self.help_offset.set(self.overlay_max.get());
                     return;
                 }
                 _ => {}
@@ -1681,22 +1791,23 @@ impl App {
                 self.places_cursor = 0;
                 self.places_query.clear();
                 self.mode = Mode::Places;
+                self.save_recent_places();
             }
             Command::PinPlace => self.pin_place(),
             Command::RemovePlace => self.remove_place(),
             Command::ClearRecent => self.clear_recent_places(),
             Command::PreviousJob => {
                 self.history_index = self.history_index.saturating_sub(1);
-                self.help_offset = 0;
+                self.help_offset.set(0);
             }
             Command::NextJob => {
                 self.history_index = (self.history_index + 1)
                     .min(self.job_history.entries().len().saturating_sub(1));
-                self.help_offset = 0;
+                self.help_offset.set(0);
             }
             Command::ToggleJobFilter => {
                 self.job_failures_only = !self.job_failures_only;
-                self.help_offset = 0;
+                self.help_offset.set(0);
             }
             Command::RetryJob => self.retry_job(),
             Command::ExportJob => {
@@ -1717,7 +1828,7 @@ impl App {
                     .is_some_and(|entry| entry.kind == FileKind::File)
                 {
                     self.structured_preview = !self.structured_preview;
-                    self.preview_offset = 0;
+                    self.preview_anchor = Anchor::default();
                     self.update_preview();
                 } else {
                     self.log("select a regular file for structured preview");
@@ -1726,7 +1837,7 @@ impl App {
             Command::ToggleInspector => self.inspector_visible = !self.inspector_visible,
             Command::OpenActions => self.open_actions(),
             Command::OpenJobs => {
-                self.help_offset = 0;
+                self.help_offset.set(0);
                 self.mode = Mode::Jobs;
             }
             Command::CancelJob => {
@@ -1763,14 +1874,14 @@ impl App {
             }
             Command::HalfDown => {
                 if self.mode == Mode::Preview || self.mode == Mode::Log {
-                    self.scroll_preview(10);
+                    self.scroll_preview(self.preview_page_size());
                 } else {
                     self.page_files(true);
                 }
             }
             Command::HalfUp => {
                 if self.mode == Mode::Preview || self.mode == Mode::Log {
-                    self.scroll_preview(-10);
+                    self.scroll_preview(-self.preview_page_size());
                 } else {
                     self.page_files(false);
                 }
@@ -1778,7 +1889,7 @@ impl App {
             Command::First => {
                 if self.mode == Mode::Preview || self.mode == Mode::Log {
                     self.scroll_preview_to_top();
-                } else {
+                } else if self.cursor != 0 {
                     self.cursor = 0;
                     self.update_preview();
                 }
@@ -1786,7 +1897,7 @@ impl App {
             Command::Last => {
                 if self.mode == Mode::Preview || self.mode == Mode::Log {
                     self.scroll_preview_to_bottom();
-                } else {
+                } else if self.cursor != self.entries.len().saturating_sub(1) {
                     self.cursor = self.entries.len().saturating_sub(1);
                     self.update_preview();
                 }
@@ -1802,9 +1913,7 @@ impl App {
             }
             Command::ToggleSelect => self.toggle_selected(),
             Command::SelectAll => {
-                for entry in &self.entries {
-                    self.selected.insert(entry.path.clone());
-                }
+                self.selected.select_all(&self.entries);
                 self.log(format!("selected {}", self.selected.len()));
             }
             Command::ClearSelection => {
@@ -1817,16 +1926,16 @@ impl App {
             Command::CopyName => self.copy_focused_name(),
             Command::CopyRelativePath => self.copy_focused_relative_path(),
             Command::CopyAbsolutePath => self.copy_focused_absolute_path(),
-            Command::CopyTo => {
-                self.pending_direct_targets = Some(self.capture_operation_targets("copy"));
-                self.mode = Mode::CopyTo;
-                self.input.clear();
-                self.pending_rename = None;
-                self.pending_destructive_targets = None;
-            }
-            Command::MoveTo => {
-                self.pending_direct_targets = Some(self.capture_operation_targets("move"));
-                self.mode = Mode::MoveTo;
+            Command::CopyTo | Command::MoveTo => {
+                let copy = command == Command::CopyTo;
+                let targets = self.capture_operation_targets();
+                if targets.is_empty() {
+                    self.log("No file selected");
+                    return;
+                }
+                self.pending_direct_targets = Some(targets);
+                self.mode = if copy { Mode::CopyTo } else { Mode::MoveTo };
+                self.navigation_error = None;
                 self.input.clear();
                 self.pending_rename = None;
                 self.pending_destructive_targets = None;
@@ -1836,24 +1945,20 @@ impl App {
             Command::CycleSort => self.cycle_sort(),
             Command::ReverseSort => self.reverse_sort(),
             Command::Rename => {
-                if let Some((path, name)) = self.focused().and_then(|entry| {
-                    entry
-                        .raw_name
-                        .to_str()
-                        .map(|name| (entry.path.clone(), name.to_string()))
-                }) {
-                    match BufferedPath::new(path) {
-                        Ok(buffered) => {
-                            self.pending_rename = Some(buffered);
-                            self.pending_direct_targets = None;
-                            self.pending_destructive_targets = None;
-                            self.input = name;
-                            self.mode = Mode::Rename;
-                        }
-                        Err(err) => self.log(format!("rename skipped: {err}")),
-                    }
-                } else if self.focused().is_some() {
-                    self.log("rename unsupported for non-UTF-8 file name");
+                if let Some((entry, identity)) = self.entries.get_with_identity(self.cursor) {
+                    let Some(name) = entry.raw_name.to_str() else {
+                        self.log("rename unsupported for non-UTF-8 file name");
+                        return;
+                    };
+                    self.pending_rename = Some(BufferedPath::observed(
+                        &entry.path,
+                        MarkMetadata::new(entry, identity),
+                    ));
+                    self.pending_direct_targets = None;
+                    self.pending_destructive_targets = None;
+                    self.input.set(name.to_owned());
+                    self.mode = Mode::Rename;
+                    self.navigation_error = None;
                 }
             }
             Command::Trash => {
@@ -1868,22 +1973,32 @@ impl App {
             }
             Command::Edit => self.open_in_editor(),
             Command::Input(ch) => self.handle_input(ch),
-            Command::Backspace => {
+            Command::CursorLeft => self.input.left(),
+            Command::CursorRight => self.input.right(),
+            Command::LineStart => self.input.home(),
+            Command::LineEnd => self.input.end(),
+            Command::Backspace | Command::DeleteForward | Command::ClearBeforeCursor => {
                 self.cancel_pending_goto();
-                self.input.pop();
-                if self.mode == Mode::Filter {
-                    self.refresh_visible_entries();
-                    self.preview_offset = 0;
+                match command {
+                    Command::Backspace => self.input.backspace(),
+                    Command::DeleteForward => self.input.delete(),
+                    _ => self.input.clear_before_cursor(),
                 }
+                self.input_changed();
             }
             Command::Submit => self.submit(),
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.dispatch_key(key);
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent) -> KeyFrame {
         if key.kind == crossterm::event::KeyEventKind::Release {
-            return;
+            return KeyFrame::Unchanged;
         }
+        let had_chord = !self.key_state.pending.is_empty();
         let context = self.key_context();
         let matched = self.key_state.feed(&self.keymap, context, key);
         self.pending_y = self
@@ -1899,33 +2014,114 @@ impl App {
         for ch in std::mem::take(&mut self.key_state.replay) {
             self.input_text(ch);
         }
-        match matched {
+        let frame = match matched {
             crate::keymap::KeyMatch::Action(action) => {
                 if action == "force_quit" {
                     self.handle_command(Command::ForceQuit);
-                    return;
+                    return KeyFrame::Boundary;
                 }
                 if let Some(menu) = self.actions.as_mut() {
                     match menu.handle_action(&action) {
-                        crate::actions::MenuResult::Pending => {}
-                        crate::actions::MenuResult::Cancel => self.actions = None,
+                        crate::actions::MenuResult::Pending => KeyFrame::Batch,
+                        crate::actions::MenuResult::Cancel => {
+                            self.actions = None;
+                            KeyFrame::Boundary
+                        }
                         crate::actions::MenuResult::Run(command) => {
                             self.actions = None;
                             self.handle_command(command);
+                            KeyFrame::Boundary
                         }
                     }
                 } else if self.mode == Mode::Trash && action == "refresh" {
                     self.load_trash();
+                    KeyFrame::Boundary
                 } else if let Some(command) = Command::from_action(&action) {
-                    self.handle_command(command);
+                    self.dispatch_command(command)
+                } else {
+                    KeyFrame::Unchanged
                 }
             }
-            crate::keymap::KeyMatch::Pending => {}
+            crate::keymap::KeyMatch::Pending => KeyFrame::Boundary,
             crate::keymap::KeyMatch::Unbound => {
-                if let Some(ch) = crate::bindings::printable(key) {
+                if self.mode == Mode::CheckingTransfer {
+                    if matches!(self.keymap.resolve("files",&[key]),
+                        crate::keymap::KeyMatch::Action(id) if id=="cancel_job")
+                    {
+                        self.handle_command(Command::CancelJob);
+                        return KeyFrame::Boundary;
+                    }
+                    return KeyFrame::Unchanged;
+                }
+                if matches!(context, "actions" | "input" | "places")
+                    && let Some(ch) = crate::bindings::printable(key)
+                {
                     self.input_text(ch);
+                    if self.confirming() {
+                        KeyFrame::Boundary
+                    } else {
+                        KeyFrame::Batch
+                    }
+                } else {
+                    KeyFrame::Unchanged
                 }
             }
+        };
+        if had_chord { KeyFrame::Boundary } else { frame }
+    }
+
+    fn confirming(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::ConfirmTrash | Mode::ConfirmDelete | Mode::ConfirmRestore | Mode::Conflict
+        )
+    }
+
+    fn dispatch_command(&mut self, command: Command) -> KeyFrame {
+        let movement = matches!(
+            command,
+            Command::Up
+                | Command::Down
+                | Command::HalfUp
+                | Command::HalfDown
+                | Command::First
+                | Command::Last
+        );
+        let edit = matches!(
+            command,
+            Command::Backspace
+                | Command::DeleteForward
+                | Command::CursorLeft
+                | Command::CursorRight
+                | Command::LineStart
+                | Command::LineEnd
+                | Command::ClearBeforeCursor
+        );
+        let state = (
+            self.mode,
+            self.cursor,
+            self.preview_anchor,
+            self.log_paused(),
+        );
+        self.handle_command(command);
+        if self.mode != state.0 || self.confirming() {
+            return KeyFrame::Boundary;
+        }
+        if movement
+            && matches!(self.mode, Mode::Normal | Mode::Preview | Mode::Log)
+            && state
+                == (
+                    self.mode,
+                    self.cursor,
+                    self.preview_anchor,
+                    self.log_paused(),
+                )
+        {
+            KeyFrame::Unchanged
+        } else if movement || edit {
+            KeyFrame::Batch
+        } else {
+            KeyFrame::Boundary
         }
     }
 
@@ -1938,6 +2134,7 @@ impl App {
     }
 
     pub fn set_keymap(&mut self, map: crate::keymap::Keymap) {
+        self.page_layout.take();
         self.keymap = std::sync::Arc::new(map);
         self.key_state.clear();
         self.actions = None;
@@ -1966,7 +2163,18 @@ impl App {
         &self.help_context
     }
     pub fn help_offset(&self) -> usize {
-        self.help_offset
+        self.help_offset.get()
+    }
+
+    pub(crate) fn set_overlay_offset(&self, offset: usize) {
+        self.help_offset.set(offset);
+    }
+
+    pub(crate) fn fit_overlay(&self, total: usize, capacity: usize) -> usize {
+        let last = total.saturating_sub(capacity);
+        self.overlay_max.set(last);
+        self.help_offset.set(self.help_offset().min(last));
+        self.help_offset()
     }
 
     pub fn mode(&self) -> Mode {
@@ -1979,6 +2187,41 @@ impl App {
 
     pub fn actions(&self) -> Option<&crate::actions::ActionMenu<Command>> {
         self.actions.as_ref()
+    }
+
+    // Never re-target an already open command after background work replaced
+    // its rows. Keep the query and cursor, including when a user is mid-chord.
+    fn invalidate_file_actions(&mut self) {
+        if let Some(menu) = &mut self.actions {
+            menu.disable_where(
+                |command| {
+                    matches!(
+                        command,
+                        Command::Open
+                            | Command::ToggleSelect
+                            | Command::SelectAll
+                            | Command::Copy
+                            | Command::Cut
+                            | Command::Paste
+                            | Command::CopyName
+                            | Command::CopyRelativePath
+                            | Command::CopyAbsolutePath
+                            | Command::CopyTo
+                            | Command::MoveTo
+                            | Command::Rename
+                            | Command::Trash
+                            | Command::PermanentDelete
+                            | Command::Edit
+                            | Command::OpenLog
+                            | Command::ToggleStructured
+                            | Command::CancelJob
+                            | Command::RetryJob
+                            | Command::ExportJob
+                    )
+                },
+                "Files changed. Reopen actions.",
+            );
+        }
     }
 
     fn open_actions(&mut self) {
@@ -2002,9 +2245,12 @@ impl App {
                 Action::new("Close preview", "q", Command::Cancel),
             ]);
         } else if self.mode == Mode::Normal {
-            if self.copy_buffer_len() > 0 {
-                actions.push(Action::new("Paste buffer", "p", Command::Paste));
-            }
+            let paste = Action::new("Paste buffer", "p", Command::Paste);
+            actions.push(if self.copy_buffer_len() > 0 {
+                paste
+            } else {
+                paste.disabled("Copy or cut items first")
+            });
             if let Some(entry) = self.focused() {
                 actions.push(Action::new(
                     if entry.kind == FileKind::Directory {
@@ -2126,7 +2372,27 @@ impl App {
             action.key = crate::bindings::label(&self.keymap, context, action.command.action_id())
                 .unwrap_or_else(|| "unbound".into());
         }
-        self.actions = Some(ActionMenu::new(actions).with_bindings(&self.keymap));
+        let mut menu = ActionMenu::new(actions).with_bindings(&self.keymap);
+        if self.job_active() {
+            menu.disable_where(
+                |command| {
+                    matches!(
+                        command,
+                        Command::Paste
+                            | Command::CopyTo
+                            | Command::MoveTo
+                            | Command::Rename
+                            | Command::Trash
+                            | Command::PermanentDelete
+                            | Command::Edit
+                            | Command::RetryJob
+                            | Command::ExportJob
+                    )
+                },
+                "A file task is still running",
+            );
+        }
+        self.actions = Some(menu);
     }
 
     pub fn cwd(&self) -> &Path {
@@ -2137,8 +2403,24 @@ impl App {
         if self.directory_loading() {
             &[]
         } else {
-            &self.entries
+            self.entries.as_slice()
         }
+    }
+
+    pub(crate) fn visible_count(&self) -> usize {
+        if self.directory_loading() {
+            0
+        } else {
+            self.entries.len()
+        }
+    }
+
+    pub(crate) fn visible_rows(&self) -> impl ExactSizeIterator<Item = &FileEntry> {
+        self.entries.iter().take(self.visible_count())
+    }
+
+    pub(crate) fn selection_summary(&self) -> (u64, usize) {
+        self.selected.summary()
     }
 
     pub fn cursor(&self) -> usize {
@@ -2160,11 +2442,19 @@ impl App {
             .unwrap_or(0)
     }
 
+    pub(crate) fn buffer_paths(&self) -> impl Iterator<Item = &Path> {
+        self.transfer_buffer
+            .iter()
+            .flat_map(|buffer| buffer.paths.iter().map(|item| item.path.as_path()))
+    }
+
     pub fn transfer_marker_for(&self, path: &Path) -> &'static str {
         let Some(buffer) = &self.transfer_buffer else {
             return " ";
         };
-        if !buffer.paths.iter().any(|candidate| candidate.path == path) {
+        // Buffer sources come from the ordered marks or a single focused path.
+        // Removing successful cuts retains that order.
+        if BufferedPath::find(&buffer.paths, path).is_none() {
             return " ";
         }
         match buffer.kind {
@@ -2184,6 +2474,10 @@ impl App {
                 format!("{kind} {}", buffer.paths.len())
             })
             .unwrap_or_else(|| "EMPTY 0".to_string())
+    }
+
+    pub(crate) fn sort_key(&self) -> SortKey {
+        self.sort_key
     }
 
     pub fn sort_label(&self) -> String {
@@ -2226,31 +2520,74 @@ impl App {
 
     pub fn filter(&self) -> &str {
         if self.mode == Mode::Filter {
-            &self.input
+            self.input.text()
+        } else if let Some(pending) = self
+            .readers
+            .as_ref()
+            .and_then(|reads| reads.pending_directory.as_ref())
+        {
+            pending
+                .applied_filter
+                .as_deref()
+                .unwrap_or(if pending.navigation { "" } else { &self.filter })
         } else {
             &self.filter
         }
     }
 
     pub fn input(&self) -> &str {
-        &self.input
+        self.input.text()
+    }
+
+    pub(crate) fn input_parts(&self) -> (&str, &str) {
+        self.input.split()
+    }
+
+    fn preview_window(&self) -> Viewport {
+        if self.log_active() {
+            Viewport {
+                columns: 0,
+                rows: self.log_view_lines.get(),
+            }
+        } else {
+            self.viewport.get()
+        }
+    }
+
+    fn preview_page_size(&self) -> isize {
+        self.preview_window().page_size()
+    }
+
+    fn preview_top(&self) -> Anchor {
+        let view = self.preview_window();
+        if self.log_active() && !self.log_paused() {
+            Anchor::line(self.preview.lines.len().saturating_sub(view.rows))
+        } else {
+            view.fit(&self.preview.lines, self.preview_anchor)
+        }
     }
 
     pub fn preview_offset(&self) -> usize {
+        self.preview_top().line
+    }
+
+    pub(crate) fn preview_rows(
+        &self,
+        width: usize,
+        rows: usize,
+    ) -> impl Iterator<Item = (usize, &str)> {
         if self.log_active() {
-            let last_page = self
-                .preview
-                .lines
-                .len()
-                .saturating_sub(self.log_view_lines.get());
-            if self.log_paused() {
-                self.preview_offset.min(last_page)
-            } else {
-                last_page
-            }
+            self.set_log_view_lines(rows);
         } else {
-            self.preview_offset
+            self.viewport.set(Viewport {
+                columns: width,
+                rows,
+            });
         }
+        self.preview_window()
+            .from(&self.preview.lines, self.preview_top())
+            .take(rows)
+            .map(|(anchor, part)| (anchor.line, part))
     }
 
     pub fn preview_search_query(&self) -> &str {
@@ -2270,11 +2607,17 @@ impl App {
     }
 
     pub fn operation_target_count(&self) -> usize {
-        self.operation_target_paths_for_display().len()
+        self.pending_destructive_targets.as_ref().map_or_else(
+            || {
+                self.selected_len()
+                    .max(usize::from(self.focused().is_some()))
+            },
+            Vec::len,
+        )
     }
 
     pub fn operation_target_first(&self) -> Option<PathBuf> {
-        self.operation_target_paths_for_display().into_iter().next()
+        self.operation_target_paths_for_display().next().cloned()
     }
 
     pub fn operation_target_source(&self) -> &'static str {
@@ -2287,16 +2630,15 @@ impl App {
 
     pub fn operation_target_labels(&self, limit: usize) -> Vec<String> {
         self.operation_target_paths_for_display()
-            .into_iter()
             .take(limit)
-            .map(|path| crate::fs_core::display_path(&path))
+            .map(|path| crate::fs_core::display_path(path))
             .collect()
     }
 
     pub fn conflict_count(&self) -> usize {
         self.pending_file_operation
             .as_ref()
-            .map(|operation| self.conflict_targets(operation).len())
+            .map(|operation| operation.approved_conflicts.len())
             .unwrap_or(0)
     }
 
@@ -2317,10 +2659,11 @@ impl App {
         self.pending_file_operation
             .as_ref()
             .map(|operation| {
-                self.conflict_targets(operation)
-                    .into_iter()
+                operation
+                    .approved_conflicts
+                    .iter()
                     .take(limit)
-                    .map(|path| crate::fs_core::display_path(&path))
+                    .map(|item| crate::fs_core::display_path(&item.path))
                     .collect()
             })
             .unwrap_or_default()
@@ -2341,27 +2684,35 @@ impl App {
             self.request_directory(self.cwd.clone(), false, false, focus, None);
             return;
         }
-        match read_dir_entries_with_diagnostics(&self.cwd, self.show_hidden, "") {
-            Ok(result) => {
-                self.all_entries = result.entries;
-                self.sort_all_entries();
-                self.refresh_visible_entries();
+        match read_listing(&self.cwd, self.show_hidden) {
+            Ok((listing, skipped)) => {
+                self.accept_listing(listing);
                 if !self.log_active() {
-                    self.preview_offset = 0;
+                    self.preview_anchor = Anchor::default();
                 }
-                if result.skipped > 0 {
-                    self.log(format!("skipped {} unreadable item(s)", result.skipped));
+                if skipped > 0 {
+                    self.log(format!("skipped {skipped} unreadable item(s)"));
                 }
             }
             Err(err) => {
                 self.log(format!("error: {err}"));
-                self.all_entries.clear();
-                self.entries.clear();
+                self.entries = Listing::default();
                 self.selected.clear();
                 self.update_preview();
                 if !self.log_active() {
-                    self.preview_offset = 0;
+                    self.preview_anchor = Anchor::default();
                 }
+            }
+        }
+    }
+
+    fn set_inline_preview(&mut self, visible: bool) {
+        if self.inline_preview != visible {
+            self.inline_preview = visible;
+            if !self.directory_loading()
+                && !matches!(self.mode, Mode::Preview | Mode::PreviewSearch)
+            {
+                self.update_preview();
             }
         }
     }
@@ -2370,7 +2721,11 @@ impl App {
         if self.log_active() {
             return;
         }
-        let path = self.focused().map(|entry| entry.path.clone());
+        let fullscreen = matches!(self.mode, Mode::Preview | Mode::PreviewSearch);
+        let path = self
+            .focused()
+            .filter(|_| self.inline_preview || fullscreen)
+            .map(|entry| entry.path.clone());
         let cached = path
             .as_ref()
             .and_then(|path| {
@@ -2383,11 +2738,19 @@ impl App {
             readers.preview_generation = readers.preview_generation.wrapping_add(1);
             readers.preview.clear_pending();
             readers.preview_loading = path.is_some();
-            readers.pending_preview = path
-                .as_ref()
-                .map(|path| (Instant::now() + PREVIEW_SETTLE, path.clone()));
+            readers.pending_preview = path.as_ref().map(|path| {
+                (
+                    Instant::now()
+                        + if fullscreen {
+                            Duration::ZERO
+                        } else {
+                            PREVIEW_SETTLE
+                        },
+                    path.clone(),
+                )
+            });
             self.preview = cached.unwrap_or_else(|| {
-                Preview::message(
+                Arc::new(Preview::message(
                     path.unwrap_or_else(|| self.cwd.clone()),
                     PreviewKind::Empty,
                     if readers.preview_loading {
@@ -2395,63 +2758,37 @@ impl App {
                     } else {
                         "No file selected"
                     },
-                )
+                ))
             });
-            self.preview_search_matches.clear();
-            self.preview_search_index = None;
+            self.invalidate_matches();
             return;
         }
         if let Some(path) = self.focused().map(|entry| entry.path.clone()) {
             self.preview = self.preview_for_path(&path);
         } else {
-            self.preview =
-                Preview::message(self.cwd.clone(), PreviewKind::Empty, "No file selected");
+            self.preview = Arc::new(Preview::message(
+                self.cwd.clone(),
+                PreviewKind::Empty,
+                "No file selected",
+            ));
         }
+        self.reindex_search(true);
     }
 
-    fn preview_for_path(&mut self, path: &Path) -> Preview {
-        let signature = preview_signature(path);
-        if let Some(signature) = &signature
-            && let Some(index) = self.preview_cache.iter().position(|cache| {
-                cache.path == path
-                    && cache.structured == self.structured_preview
-                    && &cache.signature == signature
-            })
-            && let Some(cache) = self.preview_cache.remove(index)
-        {
-            let preview = cache.preview.clone();
-            self.preview_cache.push_back(cache);
-            return preview;
-        }
-        let preview = match if self.structured_preview {
-            crate::preview::preview_file_structured(path)
-        } else {
-            preview_file(path)
-        } {
-            Ok(preview) => preview,
-            Err(err) => Preview::message(
-                path.to_path_buf(),
-                PreviewKind::Error,
-                crate::fs_core::escape_display(&err.to_string()),
-            ),
-        };
-        if let Some(signature) = signature
-            && preview.kind != PreviewKind::Error
-        {
-            let estimated_bytes = preview_cache_bytes(&preview);
-            self.preview_cache.retain(|cache| cache.path != path);
-            if estimated_bytes <= PREVIEW_CACHE_ENTRY_BYTES_LIMIT {
-                self.preview_cache.push_back(CachedPreview {
-                    structured: self.structured_preview,
-                    path: path.to_path_buf(),
-                    signature,
-                    preview: preview.clone(),
-                    estimated_bytes,
-                });
-                self.trim_preview_cache();
-            }
-        }
-        preview
+    fn preview_for_path(&mut self, path: &Path) -> Arc<Preview> {
+        let cached = self
+            .preview_cache
+            .iter()
+            .find(|piece| piece.path == path && piece.structured == self.structured_preview);
+        let loaded = read_preview(PreviewRead {
+            path: path.to_path_buf(),
+            structured: self.structured_preview,
+            show_hidden: self.show_hidden,
+            signature: cached.map(|piece| piece.signature.clone()),
+            cached: cached.map(|piece| Arc::clone(&piece.preview)),
+        });
+        self.cache_loaded_preview(&loaded);
+        loaded.preview
     }
 
     fn trim_preview_cache(&mut self) {
@@ -2472,49 +2809,78 @@ impl App {
     }
 
     fn scroll_preview(&mut self, delta: isize) {
-        self.preview_offset = self.preview_offset();
-        if self.preview.lines.is_empty() {
-            self.preview_offset = 0;
-            return;
-        }
-        if delta.is_negative() {
-            self.preview_offset = self.preview_offset.saturating_sub(delta.unsigned_abs());
-        } else {
-            self.preview_offset = self.preview_offset.saturating_add(delta as usize).min(
-                self.preview
-                    .lines
-                    .len()
-                    .saturating_sub(if self.log_active() {
-                        self.log_view_lines.get()
-                    } else {
-                        1
-                    }),
-            );
-        }
+        self.preview_anchor =
+            self.preview_window()
+                .scroll(&self.preview.lines, self.preview_top(), delta);
     }
 
     fn scroll_preview_to_top(&mut self) {
-        self.preview_offset = 0;
+        self.preview_anchor = Anchor::default();
         self.pending_g = false;
     }
 
     fn scroll_preview_to_bottom(&mut self) {
-        self.preview_offset = self
-            .preview
-            .lines
-            .len()
-            .saturating_sub(if self.log_active() {
-                self.log_view_lines.get()
-            } else {
-                1
-            });
+        // Keep End pinned when the search field appears or the terminal resizes.
+        self.preview_anchor = Anchor::line(usize::MAX);
         self.pending_g = false;
+    }
+
+    fn focus_match(&mut self, line: usize) {
+        if let Some(text) = self.preview.lines.get(line) {
+            self.preview_anchor = Anchor::at_match(line, text, &self.preview_search_query);
+        } else {
+            self.invalidate_matches();
+        }
+    }
+
+    fn invalidate_matches(&mut self) {
+        self.preview_search_matches.clear();
+        self.preview_search_index = None;
+    }
+
+    pub(crate) fn search_pending(&self) -> bool {
+        if self.log_active() {
+            self.log_snapshot().is_none()
+        } else {
+            self.directory_loading() || self.preview_loading()
+        }
+    }
+
+    /// Match indices belong to exactly one snapshot. Never index a loading
+    /// message or a cached preview still awaiting verification.
+    fn reindex_search(&mut self, seek: bool) {
+        let prior = self.preview_search_index.unwrap_or(0);
+        self.invalidate_matches();
+        if self.preview_search_query.is_empty()
+            || self.search_pending()
+            || !matches!(
+                self.mode,
+                Mode::Preview | Mode::PreviewSearch | Mode::Log | Mode::LogSearch
+            )
+        {
+            return;
+        }
+        let query = self.preview_search_query.to_lowercase();
+        self.preview_search_matches.extend(
+            self.preview
+                .lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, line)| line.to_lowercase().contains(&query).then_some(i)),
+        );
+        if let Some(&first) = self.preview_search_matches.first() {
+            if seek {
+                self.preview_search_index = Some(0);
+                self.focus_match(first);
+            } else {
+                self.preview_search_index = Some(prior.min(self.preview_search_matches.len() - 1));
+            }
+        }
     }
 
     fn clear_preview_search(&mut self) {
         self.preview_search_query.clear();
-        self.preview_search_matches.clear();
-        self.preview_search_index = None;
+        self.invalidate_matches();
         self.input.clear();
     }
 
@@ -2522,7 +2888,7 @@ impl App {
         if self.mode != Mode::Preview && self.mode != Mode::Log {
             return;
         }
-        self.input = self.preview_search_query.clone();
+        self.input.set(self.preview_search_query.clone());
         self.mode = if self.mode == Mode::Log {
             self.pause_log();
             Mode::LogSearch
@@ -2532,38 +2898,22 @@ impl App {
     }
 
     fn execute_preview_search(&mut self) {
-        let query = self.input.trim().to_string();
-        self.preview_search_query = query.clone();
+        self.preview_search_query = self.input.text().trim().to_owned();
         self.input.clear();
-        self.mode = Mode::Preview;
-        if query.is_empty() {
-            self.preview_search_matches.clear();
-            self.preview_search_index = None;
-            return;
+        self.mode = if self.log_active() {
+            Mode::Log
+        } else {
+            Mode::Preview
+        };
+        self.reindex_search(true);
+        if !self.preview_search_query.is_empty() && !self.search_pending() {
+            let outcome = if self.preview_search_matches.is_empty() {
+                "no match"
+            } else {
+                "search"
+            };
+            self.log(format!("{outcome}: {}", self.preview_search_query));
         }
-
-        let lower_query = query.to_lowercase();
-        self.preview_search_matches = self
-            .preview
-            .lines
-            .iter()
-            .enumerate()
-            .filter_map(|(index, line)| {
-                if line.to_lowercase().contains(&lower_query) {
-                    Some(index)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if self.preview_search_matches.is_empty() {
-            self.preview_search_index = None;
-            self.log(format!("no match: {query}"));
-            return;
-        }
-        self.preview_search_index = Some(0);
-        self.preview_offset = self.preview_search_matches[0];
-        self.log(format!("search: {query}"));
     }
 
     fn preview_search_next(&mut self) {
@@ -2575,7 +2925,7 @@ impl App {
             None => 0,
         };
         self.preview_search_index = Some(next);
-        self.preview_offset = self.preview_search_matches[next];
+        self.focus_match(self.preview_search_matches[next]);
     }
 
     fn preview_search_prev(&mut self) {
@@ -2588,7 +2938,7 @@ impl App {
             None => 0,
         };
         self.preview_search_index = Some(prev);
-        self.preview_offset = self.preview_search_matches[prev];
+        self.focus_match(self.preview_search_matches[prev]);
     }
 
     fn open_in_editor(&mut self) {
@@ -2653,11 +3003,14 @@ impl App {
             self.cursor = 0;
             return;
         }
-        self.cursor = self
+        let next = self
             .cursor
             .saturating_add_signed(delta)
             .min(self.entries.len() - 1);
-        self.update_preview();
+        if next != self.cursor {
+            self.cursor = next;
+            self.update_preview();
+        }
     }
 
     fn cycle_sort(&mut self) {
@@ -2668,27 +3021,46 @@ impl App {
         };
         self.sort_reverse = false;
         self.sort_entries();
-        self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
-        self.update_preview();
         self.log(format!("sort {}", self.sort_label()));
     }
 
     fn reverse_sort(&mut self) {
         self.sort_reverse = !self.sort_reverse;
         self.sort_entries();
-        self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
-        self.update_preview();
         self.log(format!("sort {}", self.sort_label()));
     }
 
+    fn accept_listing(&mut self, listing: Listing) {
+        self.entries = listing;
+        // The directory worker already returns kind/name ascending.
+        if self.sort_key != SortKey::Kind || self.sort_reverse {
+            self.sort_all_entries();
+        }
+        self.entries.filter(if self.mode == Mode::Filter {
+            self.input.text()
+        } else {
+            &self.filter
+        });
+        if self.mode != Mode::Filter {
+            self.selected.retain_visible(&self.entries);
+        }
+        self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
+        // Even when the same path stays focused a new listing can have new data.
+        self.update_preview();
+    }
+
     fn sort_entries(&mut self) {
+        let focus = self.focused().map(|entry| entry.raw_name.clone());
         self.sort_all_entries();
-        self.refresh_visible_entries();
+        self.entries.filter(&self.filter);
+        if let Some(name) = focus {
+            self.restore_row(&name);
+        }
     }
 
     fn sort_all_entries(&mut self) {
         let key = self.sort_key;
-        self.all_entries.sort_by(|a, b| {
+        self.entries.sort_by(|a, b| {
             let ordering = match key {
                 SortKey::Kind => kind_rank(a.kind)
                     .cmp(&kind_rank(b.kind))
@@ -2711,22 +3083,34 @@ impl App {
     }
 
     fn refresh_visible_entries(&mut self) {
-        if self.filter().is_empty() {
-            self.entries = self.all_entries.clone();
+        if self.directory_loading() {
+            return;
+        }
+        let previous = self.entries.source_index(self.cursor);
+        self.entries.filter(if self.mode == Mode::Filter {
+            self.input.text()
         } else {
-            let filter = self.filter().to_lowercase();
-            self.entries = self
-                .all_entries
-                .iter()
-                .filter(|entry| entry.name_lower.contains(&filter))
-                .cloned()
-                .collect();
-        }
+            &self.filter
+        });
         if self.mode != Mode::Filter {
-            self.retain_visible_selection();
+            self.selected.retain_visible(&self.entries);
         }
-        self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
-        self.update_preview();
+        if let Some(row) = previous.and_then(|index| self.entries.visible_index(index)) {
+            self.cursor = row;
+        } else {
+            self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
+            self.update_preview();
+        }
+    }
+
+    fn restore_row(&mut self, name: &OsStr) -> bool {
+        let row = self.entries.iter().position(|e| e.raw_name == name);
+        if let Some(index) = row {
+            self.cursor = index;
+            true
+        } else {
+            false
+        }
     }
 
     fn go_parent(&mut self) {
@@ -2782,26 +3166,24 @@ impl App {
                 self.mode = Mode::Preview;
                 self.update_preview();
                 self.clear_preview_search();
-                self.preview_offset = 0;
+                self.preview_anchor = Anchor::default();
             }
         }
     }
 
     fn toggle_selected(&mut self) {
-        if let Some(path) = self.focused().map(|entry| entry.path.clone())
-            && !self.selected.remove(&path)
-        {
-            self.selected.insert(path);
+        if !self.directory_loading() {
+            self.selected.toggle_row(&self.entries, self.cursor);
         }
     }
 
     fn begin_destructive_confirmation(&mut self, mode: Mode) {
-        let action = match mode {
-            Mode::ConfirmTrash => "trash",
-            Mode::ConfirmDelete => "delete",
-            _ => "operation",
-        };
-        self.pending_destructive_targets = Some(self.capture_operation_targets(action));
+        let targets = self.capture_operation_targets();
+        if targets.is_empty() {
+            self.log("No file selected");
+            return;
+        }
+        self.pending_destructive_targets = Some(targets);
         self.pending_rename = None;
         self.pending_direct_targets = None;
         self.mode = mode;
@@ -2809,23 +3191,31 @@ impl App {
     }
 
     fn copy_selection(&mut self) {
+        let paths = self.capture_operation_targets();
+        if paths.is_empty() {
+            self.log("No file selected");
+            return;
+        }
         self.transfer_revision = self.transfer_revision.wrapping_add(1);
-        let paths = self.capture_operation_targets("copy");
         let len = paths.len();
         self.transfer_buffer = Some(TransferBuffer {
             kind: TransferKind::Copy,
-            paths,
+            paths: Arc::new(paths),
         });
         self.log(format!("copied {len} item(s)"));
     }
 
     fn cut_selection(&mut self) {
+        let paths = self.capture_operation_targets();
+        if paths.is_empty() {
+            self.log("No file selected");
+            return;
+        }
         self.transfer_revision = self.transfer_revision.wrapping_add(1);
-        let paths = self.capture_operation_targets("cut");
         let len = paths.len();
         self.transfer_buffer = Some(TransferBuffer {
             kind: TransferKind::Cut,
-            paths,
+            paths: Arc::new(paths),
         });
         self.log(format!("cut {len} item(s)"));
     }
@@ -2835,25 +3225,21 @@ impl App {
             self.log("transfer buffer empty");
             return;
         };
-        let operation = PendingFileOperation {
-            kind: buffer.kind,
-            paths: buffer.paths,
-            destination: self.cwd.clone(),
-            source: FileOperationSource::TransferBuffer,
-            allow_replace: buffer.kind == TransferKind::Copy,
-            approved_conflicts: Vec::new(),
-        };
-        self.start_file_operation(operation);
+        self.start_file_operation(
+            buffer.kind,
+            buffer.paths,
+            self.cwd.clone(),
+            FileOperationSource::TransferBuffer,
+        );
     }
 
     fn copy_to_destination(&mut self, move_items: bool) {
         let destination = match self.resolve_dir_input() {
             Ok(path) => path,
             Err(err) => {
-                self.log(format!("destination rejected: {err}"));
-                self.pending_direct_targets = None;
-                self.mode = Mode::Normal;
-                self.input.clear();
+                let message = format!("destination rejected: {err}");
+                self.navigation_error = Some(message.clone());
+                self.log(message);
                 return;
             }
         };
@@ -2862,66 +3248,128 @@ impl App {
         } else {
             TransferKind::Copy
         };
-        let operation = PendingFileOperation {
+        let paths = self
+            .pending_direct_targets
+            .take()
+            .unwrap_or_else(|| self.capture_operation_targets());
+        self.start_file_operation(
             kind,
-            paths: self.pending_direct_targets.take().unwrap_or_else(|| {
-                self.capture_operation_targets(if move_items { "move" } else { "copy" })
-            }),
+            Arc::new(paths),
             destination,
-            source: FileOperationSource::Direct,
-            allow_replace: !move_items,
-            approved_conflicts: Vec::new(),
-        };
-        self.start_file_operation(operation);
+            FileOperationSource::Direct,
+        );
     }
 
-    fn start_file_operation(&mut self, operation: PendingFileOperation) {
-        let conflicts = self.conflict_targets(&operation);
-        if !conflicts.is_empty() {
-            if !operation.allow_replace {
-                self.execute_file_operation(operation, false, true);
+    pub(crate) fn transfer_progress(&self) -> Option<&transfer_check::Progress> {
+        self.checks.progress()
+    }
+
+    fn start_file_operation(
+        &mut self,
+        kind: TransferKind,
+        paths: Arc<Vec<BufferedPath>>,
+        destination: PathBuf,
+        source: FileOperationSource,
+    ) {
+        // Bind this directory object before any background inspection. Its
+        // timestamp/length may change as the job creates or moves children.
+        let directory = match fs::symlink_metadata(&destination) {
+            Ok(metadata) if metadata.is_dir() => FileIdentity::from_metadata(&metadata),
+            _ => {
+                let message = format!(
+                    "Destination unavailable: {}",
+                    crate::fs_core::display_path(&destination)
+                );
+                if matches!(self.mode, Mode::CopyTo | Mode::MoveTo) {
+                    self.pending_direct_targets = Some(Arc::unwrap_or_clone(paths));
+                    self.navigation_error = Some(message.clone());
+                }
+                self.log(message);
                 return;
             }
-            let mut operation = operation;
-            operation.approved_conflicts = conflicts
-                .iter()
-                .filter_map(|target| match BufferedPath::new(target.clone()) {
-                    Ok(buffered) => Some(buffered),
-                    Err(err) => {
-                        self.log(format!("copy skipped: {err}"));
-                        None
-                    }
-                })
-                .collect();
-            self.log(format!("{} conflict(s)", conflicts.len()));
+        };
+        let operation = PendingFileOperation {
+            kind,
+            paths,
+            destination,
+            directory,
+            source,
+            allow_replace: kind == TransferKind::Copy,
+            approved_conflicts: Vec::new(),
+        };
+
+        if self.readers.is_some() && operation.paths.len() >= transfer_check::ASYNC_THRESHOLD {
+            self.input.clear();
+            match self.checks.begin(operation, self.wake.clone()) {
+                Ok(()) => self.mode = Mode::CheckingTransfer,
+                Err(err) => {
+                    self.mode = Mode::Normal;
+                    self.log(format!("Cannot check destination: {err}"));
+                }
+            }
+        } else {
+            self.accept_checked_transfer(transfer_check::check_now(operation));
+        }
+    }
+
+    fn reset_check_input(&mut self) {
+        // The check and confirmation use the same input keymap. A partially
+        // typed chord must never be replayed into a replacement decision.
+        self.key_state = Default::default();
+        self.pending_g = false;
+        self.pending_y = false;
+        self.input.clear();
+    }
+
+    fn accept_checked_transfer(&mut self, operation: PendingFileOperation) {
+        self.reset_check_input();
+        if !self.check_transfer_directory(&operation) {
+            return;
+        }
+        let conflicts = operation.approved_conflicts.len();
+        if conflicts > 0 && operation.allow_replace {
+            self.log(format!("{conflicts} conflict(s)"));
             self.pending_file_operation = Some(operation);
             self.mode = Mode::Conflict;
             self.input.clear();
-            return;
+        } else {
+            self.execute_file_operation(operation, false, conflicts > 0);
         }
-        self.execute_file_operation(operation, false, false);
+    }
+
+    fn check_transfer_directory(&mut self, operation: &PendingFileOperation) -> bool {
+        if ensure_same_object(&operation.destination, &operation.directory).is_ok() {
+            return true;
+        }
+        self.mode = Mode::Normal;
+        self.input.clear();
+        self.log("Destination changed. Choose the directory again.");
+        false
     }
 
     fn submit_conflict(&mut self) {
-        let Some(operation) = self.pending_file_operation.take() else {
+        let Some(prompt) = self.pending_file_operation.take() else {
             self.mode = Mode::Normal;
             self.input.clear();
             return;
         };
-        let decision = self.input.trim().to_ascii_lowercase();
+        if !self.check_transfer_directory(&prompt) {
+            return;
+        }
+        let decision = self.input.text().trim().to_ascii_lowercase();
         match decision.as_str() {
-            "replace" if operation.allow_replace => {
-                self.execute_file_operation(operation, true, false);
+            "replace" if prompt.allow_replace => {
+                self.execute_file_operation(prompt, true, false);
             }
             "replace" => {
-                self.pending_file_operation = Some(operation);
+                self.pending_file_operation = Some(prompt);
                 self.log("replace is only available for copy operations");
             }
             "skip" => {
-                self.execute_file_operation(operation, false, true);
+                self.execute_file_operation(prompt, false, true);
             }
             _ => {
-                self.pending_file_operation = Some(operation);
+                self.pending_file_operation = Some(prompt);
                 self.log("type replace or skip to resolve conflict");
             }
         }
@@ -2960,6 +3408,7 @@ impl App {
             },
             sources,
             operation.approved_conflicts,
+            Some(operation.directory),
         ) {
             self.job_cut_revision = cut_revision;
         }
@@ -2970,15 +3419,16 @@ impl App {
             .sources
             .iter()
             .filter_map(|path| BufferedPath::new(path.clone()).ok())
-            .collect();
-        self.start_checked_job(request, sources, Vec::new())
+            .collect::<Vec<_>>();
+        self.start_checked_job(request, sources, Vec::new(), None)
     }
 
     fn start_checked_job(
         &mut self,
         request: crate::jobs::JobRequest,
-        sources: Vec<BufferedPath>,
-        conflicts: Vec<BufferedPath>,
+        sources: impl Into<Arc<Vec<BufferedPath>>>,
+        mut conflicts: Vec<BufferedPath>,
+        directory: Option<FileIdentity>,
     ) -> bool {
         if self.active_job.is_some() {
             self.log("file job already active");
@@ -2988,27 +3438,37 @@ impl App {
             request.kind,
             crate::jobs::JobKind::Copy { replace: true, .. }
         );
-        let remembered_request = request.clone();
-        match crate::jobs::JobHandle::spawn_validated(request, move |source, target| {
-            sources
-                .iter()
-                .find(|entry| entry.path == source)
-                .context("source identity unavailable")?
-                .ensure_current()?;
-            if replacing
-                && let Some(target) = target
-                && target_exists(target)
-            {
-                conflicts
-                    .iter()
-                    .find(|entry| entry.path == target)
-                    .with_context(|| {
-                        format!("target changed during operation: {}", target.display())
-                    })?
-                    .ensure_current()?;
-            }
-            Ok(())
-        }) {
+        // Only order the identity lookups. Request order, including retries,
+        // is also the execution order and must not be changed.
+        let mut sources = sources.into();
+        if !sources.is_sorted_by(|a, b| a.path <= b.path) {
+            Arc::make_mut(&mut sources).sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        if replacing {
+            conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+        } else {
+            conflicts = Vec::new();
+        }
+        let remembered_request = Arc::new(request);
+        match crate::jobs::JobHandle::spawn_validated(
+            Arc::clone(&remembered_request),
+            self.wake.clone(),
+            directory,
+            move |source, target| {
+                let source = BufferedPath::find(&sources, source)
+                    .and_then(|entry| entry.identity.clone())
+                    .context("source identity unavailable")?;
+                // Only a matching item from the reviewed set can confer replacement
+                // permission. A late arrival must always take the no-clobber path.
+                let replacement = target
+                    .and_then(|path| BufferedPath::find(&conflicts, path))
+                    .and_then(|entry| entry.identity.clone());
+                Ok(crate::jobs::ItemIdentities {
+                    source,
+                    replacement,
+                })
+            },
+        ) {
             Ok(job) => {
                 self.job_progress = Some(job.progress());
                 self.active_request = Some(remembered_request);
@@ -3038,10 +3498,14 @@ impl App {
     }
 
     pub fn job_active(&self) -> bool {
-        self.active_job.is_some()
+        self.active_job.is_some() || self.checks.progress().is_some()
     }
     pub fn job_progress(&self) -> Option<&crate::jobs::JobProgress> {
-        self.job_progress.as_ref()
+        if self.checks.progress().is_some() {
+            None
+        } else {
+            self.job_progress.as_ref()
+        }
     }
     /// Compatibility details from the latest task, bounded to 64 KiB including
     /// vector/path/error capacities. Exact outcome counts live in `job_history`.
@@ -3093,6 +3557,7 @@ impl App {
             readers.trash_loading = true;
             self.trash_entries.clear();
             self.trash_error = None;
+            readers.last_read_started = Instant::now();
             readers.directory.submit(
                 readers.directory_generation,
                 DirectoryRead::Trash(self.work_root.clone()),
@@ -3127,6 +3592,16 @@ impl App {
 
     /// Consume coalesced progress and a completion receipt without waiting on I/O.
     pub fn poll_job(&mut self) -> bool {
+        if self.mode == Mode::CheckingTransfer {
+            return match self.checks.poll() {
+                transfer_check::Update::Waiting(changed) => changed,
+                transfer_check::Update::Ready(operation) => {
+                    self.mode = Mode::Normal;
+                    self.accept_checked_transfer(operation);
+                    true
+                }
+            };
+        }
         let Some(job) = self.active_job.as_mut() else {
             return false;
         };
@@ -3152,13 +3627,13 @@ impl App {
             ..Default::default()
         });
         self.active_job = None;
+        self.invalidate_file_actions();
         if self.job_cut_revision.take() == Some(self.transfer_revision)
             && let Some(buffer) = &mut self.transfer_buffer
             && buffer.kind == TransferKind::Cut
         {
-            buffer
-                .paths
-                .retain(|path| !result.succeeded.contains(&path.path));
+            let completed: BTreeSet<_> = result.succeeded.iter().collect();
+            Arc::make_mut(&mut buffer.paths).retain(|path| !completed.contains(&path.path));
             if buffer.paths.is_empty() {
                 self.transfer_buffer = None;
             }
@@ -3233,39 +3708,40 @@ impl App {
         true
     }
 
-    fn conflict_targets(&self, operation: &PendingFileOperation) -> Vec<PathBuf> {
-        operation
-            .paths
-            .iter()
-            .filter_map(|source| destination_for_paste(&source.path, &operation.destination).ok())
-            .filter(|target| target_exists(target))
-            .collect()
-    }
-
     fn submit(&mut self) {
         match self.mode {
             Mode::Filter => {
-                self.filter = std::mem::take(&mut self.input);
+                let query = self.input.take();
                 self.filter_origin = None;
                 self.mode = Mode::Normal;
-                self.retain_visible_selection();
-                self.reload();
+                if let Some(pending) = self
+                    .readers
+                    .as_mut()
+                    .and_then(|r| r.pending_directory.as_mut())
+                {
+                    pending.applied_filter = Some(query);
+                    return;
+                }
+                self.filter = query;
+                // The displayed rows already represent the accepted filter. Keep
+                // them interactive; a refresh or completed job updates the snapshot.
+                self.selected.retain_visible(&self.entries);
             }
-            Mode::PreviewSearch => self.execute_preview_search(),
+            Mode::PreviewSearch | Mode::LogSearch => self.execute_preview_search(),
             Mode::Preview | Mode::Jobs | Mode::Trash => {}
             Mode::Goto => self.submit_goto(),
             Mode::Rename => self.submit_rename(),
             Mode::CopyTo => self.copy_to_destination(false),
             Mode::MoveTo => self.copy_to_destination(true),
             Mode::ConfirmTrash => {
-                if self.input == "trash" {
+                if self.input.text() == "trash" {
                     self.submit_trash();
                 } else {
                     self.log("type trash then submit to move to .tersh-trash");
                 }
             }
             Mode::ConfirmDelete => {
-                if self.input == "delete" {
+                if self.input.text() == "delete" {
                     self.submit_delete();
                 } else {
                     self.log("type delete then submit for permanent delete");
@@ -3286,11 +3762,7 @@ impl App {
             Mode::Help | Mode::Message => self.mode = Mode::Normal,
             Mode::Places => self.open_place(),
             Mode::ExportJob => self.submit_export_job(),
-            Mode::LogSearch => {
-                self.execute_preview_search();
-                self.mode = Mode::Log;
-            }
-            Mode::Normal | Mode::Log => {}
+            Mode::Normal | Mode::Log | Mode::CheckingTransfer => {}
         }
     }
 
@@ -3302,24 +3774,41 @@ impl App {
             self.mode = Mode::Normal;
             return;
         };
-        let new_name = self.input.clone();
-        if let Err(err) = validate_file_name(&new_name) {
-            self.log(format!("rename rejected: {err}"));
+        let new_name = self.input.text().to_owned();
+        if let Err(err) = source.ensure_current() {
+            self.log(format!("rename failed: {err}"));
             self.mode = Mode::Normal;
             self.input.clear();
+            self.reload();
             return;
         }
-        let target = self.cwd.join(new_name);
-        match source
-            .ensure_current()
-            .and_then(|()| rename_path(&source.path, &target))
-        {
-            Ok(()) => self.log("renamed item"),
-            Err(err) => self.log(format!("rename failed: {err}")),
+        let target = self.cwd.join(&new_name);
+        if let Err(err) = validate_file_name(&new_name).and_then(|()| {
+            if source.path == target {
+                Ok(())
+            } else {
+                rename_path(&source.path, &target)
+            }
+        }) {
+            let message = format!("rename rejected: {err}");
+            self.navigation_error = Some(message.clone());
+            self.log(message);
+            self.pending_rename = Some(source);
+            return;
         }
         self.mode = Mode::Normal;
+        self.navigation_error = None;
         self.input.clear();
-        self.reload();
+        if source.path != target {
+            self.log("renamed item");
+            let focus = OsString::from(new_name);
+            if self.readers.is_some() {
+                self.request_directory(self.cwd.clone(), false, false, Some(focus), None);
+            } else {
+                self.reload();
+                self.focus_raw_name(&focus);
+            }
+        }
     }
 
     fn submit_goto(&mut self) {
@@ -3329,7 +3818,7 @@ impl App {
                 false,
                 true,
                 None,
-                Some(self.input.clone()),
+                Some(self.input.text().to_owned()),
             );
             return;
         }
@@ -3357,18 +3846,18 @@ impl App {
     }
 
     fn submit_trash(&mut self) {
-        self.submit_destructive_job(crate::jobs::JobKind::Trash, "trash");
+        self.submit_destructive_job(crate::jobs::JobKind::Trash);
     }
 
     fn submit_delete(&mut self) {
-        self.submit_destructive_job(crate::jobs::JobKind::Delete, "delete");
+        self.submit_destructive_job(crate::jobs::JobKind::Delete);
     }
 
-    fn submit_destructive_job(&mut self, kind: crate::jobs::JobKind, label: &str) {
+    fn submit_destructive_job(&mut self, kind: crate::jobs::JobKind) {
         let sources = self
             .pending_destructive_targets
             .take()
-            .unwrap_or_else(|| self.capture_operation_targets(label));
+            .unwrap_or_else(|| self.capture_operation_targets());
         self.start_checked_job(
             crate::jobs::JobRequest {
                 kind,
@@ -3378,6 +3867,7 @@ impl App {
             },
             sources,
             Vec::new(),
+            None,
         );
     }
 
@@ -3400,17 +3890,28 @@ impl App {
             | Mode::ConfirmTrash
             | Mode::ConfirmDelete
             | Mode::Conflict => {
-                self.input.push(ch);
-                if self.mode == Mode::Filter {
-                    self.refresh_visible_entries();
-                    self.preview_offset = 0;
-                }
+                self.input.insert(ch);
+                self.input_changed();
             }
             _ => {}
         }
     }
 
+    fn input_changed(&mut self) {
+        if self.mode == Mode::Filter {
+            self.refresh_visible_entries();
+            self.preview_anchor = Anchor::default();
+        } else if matches!(
+            self.mode,
+            Mode::Goto | Mode::CopyTo | Mode::MoveTo | Mode::Rename | Mode::ExportJob
+        ) {
+            self.navigation_error = None;
+        }
+    }
     fn cancel(&mut self) {
+        if matches!(self.mode, Mode::CopyTo | Mode::MoveTo | Mode::Rename) {
+            self.navigation_error = None;
+        }
         if self.mode == Mode::Filter {
             self.mode = Mode::Normal;
             self.input.clear();
@@ -3469,7 +3970,19 @@ impl App {
         self.pending_file_operation = None;
         match self.mode {
             Mode::Normal => {
-                self.selected.clear();
+                if self.selected.is_empty() && !self.filter.is_empty() && !abandoned_directory {
+                    let focused = self.focused().map(|entry| entry.raw_name.clone());
+                    self.filter.clear();
+                    self.entries.filter("");
+                    if let Some(name) = focused {
+                        self.restore_row(&name);
+                    } else {
+                        self.cursor = 0;
+                        self.update_preview();
+                    }
+                } else if !abandoned_directory {
+                    self.selected.clear();
+                }
                 self.input.clear();
             }
             Mode::PreviewSearch => {
@@ -3501,50 +4014,40 @@ impl App {
         }
     }
 
-    fn operation_targets(&self) -> Vec<PathBuf> {
-        if !self.selected.is_empty() {
-            self.selected.iter().cloned().collect()
+    fn operation_target_paths_for_display(&self) -> Box<dyn Iterator<Item = &PathBuf> + '_> {
+        if let Some(targets) = &self.pending_destructive_targets {
+            Box::new(targets.iter().map(|target| &target.path))
+        } else if !self.selected.is_empty() {
+            Box::new(self.selected.iter())
         } else {
-            self.focused()
-                .map(|entry| vec![entry.path.clone()])
-                .unwrap_or_default()
+            Box::new(self.focused().map(|entry| &entry.path).into_iter())
         }
     }
 
-    fn operation_target_paths_for_display(&self) -> Vec<PathBuf> {
-        if matches!(self.mode, Mode::ConfirmTrash | Mode::ConfirmDelete)
-            && let Some(targets) = &self.pending_destructive_targets
-        {
-            return targets.iter().map(|target| target.path.clone()).collect();
+    /// Use identities obtained with the rows the user actually saw. The job
+    /// validates them again before any mutation. No second directory walk is
+    /// needed on the interactive thread when thousands of items are marked.
+    fn capture_operation_targets(&self) -> Vec<BufferedPath> {
+        if !self.selected.is_empty() {
+            return self
+                .selected
+                .iter_with_identity()
+                .map(|(path, item)| BufferedPath::observed(path, item))
+                .collect();
         }
-        self.operation_targets()
-    }
-
-    fn capture_operation_targets(&mut self, action: &str) -> Vec<BufferedPath> {
-        let mut buffered = Vec::new();
-        for path in self.operation_targets() {
-            match BufferedPath::new(path.clone()) {
-                Ok(target) => buffered.push(target),
-                Err(err) => {
-                    if let Some(entry) = self.entry_for_path(&path) {
-                        buffered.push(BufferedPath::from_entry(entry));
-                    } else {
-                        self.log(format!("{action} skipped: {err}"));
-                    }
-                }
-            }
+        if self.directory_loading() {
+            return Vec::new();
         }
-        buffered
-    }
-
-    fn entry_for_path(&self, path: &Path) -> Option<&FileEntry> {
         self.entries
-            .iter()
-            .chain(self.all_entries.iter())
-            .find(|entry| entry.path == path)
+            .get_with_identity(self.cursor)
+            .map(|(entry, identity)| {
+                BufferedPath::observed(&entry.path, MarkMetadata::new(entry, identity))
+            })
+            .into_iter()
+            .collect()
     }
 
-    fn focused(&self) -> Option<&FileEntry> {
+    pub(crate) fn focused(&self) -> Option<&FileEntry> {
         if self.directory_loading() {
             None
         } else {
@@ -3553,15 +4056,10 @@ impl App {
     }
 
     fn focus_raw_name(&mut self, name: &OsStr) {
-        if let Some(index) = self
-            .entries
-            .iter()
-            .position(|entry| entry.raw_name.as_os_str() == name)
-        {
-            self.cursor = index;
+        if self.restore_row(name) {
             self.update_preview();
             if !self.log_active() {
-                self.preview_offset = 0;
+                self.preview_anchor = Anchor::default();
             }
         }
     }
@@ -3597,7 +4095,7 @@ impl App {
     }
 
     fn resolve_dir_input(&self) -> Result<PathBuf> {
-        let path = expand_path(&self.input);
+        let path = expand_path(self.input.text());
         let path = if path.is_absolute() {
             path
         } else {
@@ -3609,18 +4107,6 @@ impl App {
         } else {
             anyhow::bail!("not a directory: {}", canonical.display())
         }
-    }
-
-    fn retain_visible_selection(&mut self) {
-        if self.selected.is_empty() {
-            return;
-        }
-        let visible = self
-            .entries
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect::<BTreeSet<_>>();
-        self.selected.retain(|path| visible.contains(path));
     }
 
     fn log(&mut self, message: impl Into<String>) {
@@ -3643,7 +4129,10 @@ fn retain_last_job_result(result: crate::jobs::JobResult) -> crate::jobs::JobRes
     };
     let mut used = std::mem::size_of_val(&kept);
     for failure in result.failed {
-        let mut path = PathBuf::from(failure.path.as_os_str());
+        if LAST_JOB_BYTES_LIMIT - used < std::mem::size_of::<crate::jobs::JobFailure>() {
+            break;
+        }
+        let mut path = failure.path;
         path.shrink_to_fit();
         let mut error = failure.error;
         if error.len() > 1024 {
@@ -3667,8 +4156,16 @@ fn retain_last_job_result(result: crate::jobs::JobResult) -> crate::jobs::JobRes
         (result.skipped, &mut kept.skipped),
         (result.succeeded, &mut kept.succeeded),
     ] {
-        for path in paths {
-            let mut path = PathBuf::from(path.as_os_str());
+        for mut path in paths {
+            // Don't allocate a second copy of every filename when a large
+            // result has already filled its compatibility budget.
+            let available = LAST_JOB_BYTES_LIMIT - used;
+            if available < std::mem::size_of::<PathBuf>() {
+                break;
+            }
+            if path.as_os_str().len() > available - std::mem::size_of::<PathBuf>() {
+                continue;
+            }
             path.shrink_to_fit();
             let bytes = std::mem::size_of::<PathBuf>() + path.capacity();
             if used.saturating_add(bytes) <= LAST_JOB_BYTES_LIMIT {
@@ -3735,25 +4232,47 @@ fn run_tui(
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
     let mut app = App::new_async_with_output(path, output)?;
+    let mut wait_for_input = crate::wakeup::TerminalWait::new();
+    app.wake = wait_for_input.wake();
+    if let Some(readers) = &app.readers {
+        readers.directory.set_wake(app.wake.clone());
+        readers.preview.set_wake(app.wake.clone());
+    }
+    app.set_inline_preview(terminal.size()?.width >= crate::ui::INLINE_PREVIEW_WIDTH);
     app.set_place_scope(
         std::env::var("TERSH_HOST_ALIAS").unwrap_or_else(|_| "local".into()),
         std::env::var("TERSH_HOST_ID").unwrap_or_else(|_| "local".into()),
     );
     match crate::places::Places::load_default() {
-        Ok(places) => app.set_places(places),
+        Ok(mut places) => {
+            places.enable_visit_batching();
+            app.set_places(places);
+        }
         Err(error) => {
             app.set_places(crate::places::Places::disabled());
             app.log(format!("places unavailable: {error:#}"));
         }
     }
     app.set_keymap(keymap);
-    let mut updates = crate::update_prompt::StartupCheck::start();
+    let mut updates = crate::update_prompt::StartupCheck::start_with_wake(app.wake.clone());
     let mut dirty = true;
 
     while !app.should_quit() {
         dirty |= updates.poll();
-        dirty |= app.poll_job();
+        // Give an already-queued cancel priority over accepting a finished
+        // read-only check. No write may race ahead of a buffered cancellation.
+        let before_transfer = app.mode() == Mode::CheckingTransfer && event::poll(Duration::ZERO)?;
+        if !before_transfer {
+            dirty |= app.poll_job();
+        }
+        if app.should_quit() {
+            break;
+        }
         dirty |= app.poll_readers();
+        if let Err(error) = app.places.flush_if_due(Instant::now()) {
+            app.place_error(format!("Place not saved: {error:#}"));
+            dirty = true;
+        }
         if dirty {
             terminal.draw(|frame| {
                 let body = updates.draw_notice(frame);
@@ -3761,130 +4280,73 @@ fn run_tui(
             })?;
             dirty = false;
         }
-        let poll_interval = if app.directory_loading()
-            || app.preview_loading()
-            || app.trash_loading()
-            || app.log_active()
+        if !before_transfer && let Some(wait) = app.next_wake(Instant::now(), updates.is_pending())
         {
-            Duration::from_millis(20)
-        } else {
-            Duration::from_millis(250)
-        };
-        if event::poll(poll_interval)? {
-            match event::read()? {
-                Event::Key(key) => {
-                    app.handle_key(key);
+            // A preview debounce or a deferred history save alone only needs
+            // the terminal. Avoid a trip through the worker poller per key.
+            let workers = updates.is_pending()
+                || app.job_active()
+                || app.readers.as_ref().is_some_and(AsyncReads::in_flight)
+                || matches!(app.mode(), Mode::Log | Mode::LogSearch);
+            let input = if workers {
+                wait_for_input.poll(wait)?
+            } else {
+                event::poll(wait)?
+            };
+            if !input {
+                continue;
+            }
+        }
+        // Never wait to fill a batch. Repaint before consuming input for a
+        // new mode, especially when a command has just raised a confirmation.
+        const MAX_BATCH: usize = 32;
+        let mut started = None;
+        for index in 0..MAX_BATCH {
+            match wait_for_input.read()? {
+                Event::Key(key) if key.kind != event::KeyEventKind::Release => {
+                    started.get_or_insert_with(Instant::now);
+                    let frame = app.dispatch_key(key);
                     if let Some(text) = app.take_clipboard_text() {
                         crate::clipboard::write_clipboard(&mut output.writer(), &text)?;
                     }
-                    dirty = true;
+                    dirty |= frame != KeyFrame::Unchanged;
+                    if frame == KeyFrame::Boundary
+                        || index + 1 == MAX_BATCH
+                        || app.should_quit()
+                        || started.is_some_and(|at| at.elapsed() >= Duration::from_millis(8))
+                        || !wait_for_input.more_keys()?
+                    {
+                        break;
+                    }
                 }
-                Event::Resize(_, _) => {
+                Event::Resize(width, _) => {
+                    app.set_inline_preview(width >= crate::ui::INLINE_PREVIEW_WIDTH);
                     terminal.clear()?;
                     dirty = true;
+                    break;
                 }
-                _ => {}
+                _ => break,
             }
         }
     }
     drop(terminal);
     drop(_guard);
+    if let Err(error) = app.places.flush() {
+        eprintln!("Tersh: recent directories were not saved: {error:#}");
+    }
     updates.offer_on_exit();
     Ok(app.cwd().to_path_buf())
 }
 
-fn preview_signature(path: &Path) -> Option<PreviewSignature> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    let kind = if metadata.is_dir() {
-        FileKind::Directory
-    } else if metadata.is_file() {
-        FileKind::File
-    } else if metadata.file_type().is_symlink() {
-        FileKind::Symlink
-    } else {
-        FileKind::Other
-    };
-
-    let symlink_target = if kind == FileKind::Symlink {
-        fs::read_link(path).ok()
-    } else {
-        None
-    };
-
-    let sample_hash = if kind == FileKind::File {
-        Some(preview_file_hash(path)?)
-    } else {
-        None
-    };
-
-    Some(PreviewSignature {
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
-        kind,
-        symlink_target,
-        sample_hash,
-    })
-}
-
-fn target_exists(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok()
-}
-
-fn capture_path_identity(path: &Path) -> Result<PathIdentity> {
-    fs::symlink_metadata(path)
-        .map(|metadata| PathIdentity::from_metadata(&metadata))
-        .with_context(|| format!("failed to inspect {}", crate::fs_core::display_path(path)))
-}
-
-fn ensure_path_identity(path: &Path, expected: &PathIdentity) -> Result<()> {
-    let actual = capture_path_identity(path)?;
-    if &actual != expected {
-        anyhow::bail!(
-            "path changed during operation: {}",
-            crate::fs_core::display_path(path)
-        );
-    }
-    Ok(())
-}
-
 fn preview_cache_bytes(preview: &Preview) -> usize {
-    preview.path.as_os_str().len() + preview.lines.iter().map(|line| line.len()).sum::<usize>()
-}
-
-fn preview_file_hash(path: &Path) -> Option<u64> {
-    let mut file = open_hash_file_no_follow(path)?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.file_type().is_file() {
-        return None;
-    }
-    let mut reader = std::io::Read::by_ref(&mut file).take(PREVIEW_SIGNATURE_HASH_LIMIT);
-    let mut buffer = [0; 64 * 1024];
-    let mut hasher = DefaultHasher::new();
-    metadata.len().hash(&mut hasher);
-    loop {
-        let read = reader.read(&mut buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        buffer[..read].hash(&mut hasher);
-    }
-    Some(hasher.finish())
-}
-
-#[cfg(unix)]
-fn open_hash_file_no_follow(path: &Path) -> Option<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()
-}
-
-#[cfg(not(unix))]
-fn open_hash_file_no_follow(path: &Path) -> Option<fs::File> {
-    fs::File::open(path).ok()
+    // Include Vec/String capacity: thousands of empty lines still own
+    // allocation space, even when the displayed payload is tiny.
+    std::mem::size_of::<Preview>()
+        + std::mem::size_of::<CachedPreview>()
+        + preview.path.capacity()
+        + preview.path.as_os_str().len()
+        + preview.lines.capacity() * std::mem::size_of::<String>()
+        + preview.lines.iter().map(String::capacity).sum::<usize>()
 }
 
 fn validate_editor_target(path: &Path) -> Result<()> {
@@ -4161,18 +4623,91 @@ mod tests {
     use std::io::{Seek, SeekFrom, Write};
 
     #[test]
+    fn idle_files_and_paused_logs_do_not_require_periodic_wakeups() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("app.log"), "line").unwrap();
+        let mut app = App::new_async(root.path().into()).unwrap();
+        let now = Instant::now();
+        assert!(app.next_wake(now, false).unwrap() <= Duration::from_millis(20));
+        assert!(
+            app.next_wake(now + Duration::from_secs(5), false).unwrap()
+                >= Duration::from_millis(50),
+            "blocked reads must not force continuous high frequency polling"
+        );
+        settle_async(&mut app);
+        assert_eq!(app.next_wake(Instant::now(), false), None);
+        assert!(app.next_wake(Instant::now(), true).is_some());
+        app.handle_command(Command::OpenLog);
+        assert!(app.next_wake(Instant::now(), false).is_some());
+        app.handle_command(Command::ToggleLogPause);
+        // An immediately paused initial open still returns its first snapshot.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.log_snapshot().is_none() {
+            assert!(Instant::now() < deadline);
+            assert!(app.next_wake(Instant::now(), false).is_some());
+            app.poll_readers();
+            std::thread::yield_now();
+        }
+        assert_eq!(app.next_wake(Instant::now(), false), None);
+        app.handle_command(Command::ToggleLogPause);
+        assert_eq!(app.next_wake(Instant::now(), false), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn hidden_inline_previews_defer_io_until_open_or_resize() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "original").unwrap();
+        fs::write(root.path().join("b.txt"), "second").unwrap();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker = requests.clone();
+        let readers = AsyncReads::with_handlers(read_directory, move |request| {
+            worker.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            read_preview(request)
+        })
+        .unwrap();
+        let mut app =
+            App::new_async_with_readers(root.path().into(), TerminalOutput::Stdout, readers)
+                .unwrap();
+        app.set_inline_preview(false);
+        settle_async(&mut app);
+        app.handle_command(Command::Down);
+        settle_async(&mut app);
+        assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 0);
+        app.handle_command(Command::Open);
+        settle_async(&mut app);
+        assert!(app.preview().lines[0].contains("second"));
+        app.handle_command(Command::Cancel);
+        app.handle_command(Command::Up);
+        settle_async(&mut app);
+        assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 1);
+        app.set_inline_preview(true);
+        settle_async(&mut app);
+        assert!(app.preview().lines[0].contains("original"));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn preview_hash_covers_bytes_after_first_four_kib() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("body.txt");
         let body = vec![b'a'; 8 * 1024];
         fs::write(&path, body).unwrap();
-        let first = preview_file_hash(&path).unwrap();
+        let fingerprint = || {
+            PreviewSource::read(&path, false, None)
+                .unwrap()
+                .signature()
+                .unwrap()
+        };
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let first = fingerprint();
 
         let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(SeekFrom::Start(5 * 1024)).unwrap();
         file.write_all(b"b").unwrap();
 
-        assert_ne!(first, preview_file_hash(&path).unwrap());
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert_ne!(first, fingerprint());
     }
 
     #[test]
@@ -4208,6 +4743,23 @@ mod tests {
             1
         );
         assert!(app.preview.lines.iter().any(|line| line.contains("b")));
+    }
+
+    #[test]
+    fn cache_budget_accounts_for_capacity_of_many_short_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("lines.txt"), "\n".repeat(20_000)).unwrap();
+        let app = App::new(dir.path().into()).unwrap();
+        assert!(app.preview.lines.len() >= 20_000);
+        let allocated = app.preview.lines.capacity() * std::mem::size_of::<String>()
+            + app
+                .preview
+                .lines
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>();
+        assert!(preview_cache_bytes(app.preview()) >= allocated);
+        assert!(allocated <= PREVIEW_CACHE_ENTRY_BYTES_LIMIT || app.preview_cache.is_empty());
     }
 
     #[test]
@@ -4491,7 +5043,7 @@ mod tests {
         async_goto(&mut app, &child);
         observed.recv_timeout(Duration::from_secs(2)).unwrap();
         app.handle_command(Command::Input('x'));
-        let typed = app.input.clone();
+        let typed = app.input().to_owned();
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_millis(100);
         while Instant::now() < deadline {
@@ -4598,7 +5150,7 @@ mod tests {
         for ch in destination.path().to_str().unwrap().chars() {
             app.handle_command(Command::Input(ch));
         }
-        for entry in &app.entries {
+        for entry in app.entries() {
             fs::write(&entry.path, "changed-before-submitting").unwrap();
         }
         app.handle_command(Command::Submit);

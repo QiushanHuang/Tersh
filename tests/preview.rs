@@ -240,3 +240,103 @@ fn unified_diff_preview_keeps_hunks_and_add_remove_prefixes() {
     assert!(preview.lines.iter().any(|line| line == "-old"));
     assert!(preview.lines.iter().any(|line| line == "+new"));
 }
+
+#[test]
+fn csv_truncates_at_a_grapheme_boundary_and_keeps_the_following_column_aligned() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("clusters.csv");
+    std::fs::write(
+        &path,
+        format!("{}👩‍🔬tail text,last\nshort,z\n", "x".repeat(43)),
+    )
+    .unwrap();
+    let view = preview_file_structured(&path).unwrap();
+    assert!(view.truncated);
+    assert!(view.lines[1].contains("👩‍🔬... | last"), "{}", view.lines[1]);
+    for row in &view.lines[1..=2] {
+        assert_eq!(
+            unicode_width::UnicodeWidthStr::width(row.split_once(" | ").unwrap().0),
+            48
+        );
+    }
+}
+
+#[test]
+fn csv_sparse_over_budget_output_never_silently_drops_its_truncation_marker() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sparse.csv");
+    let wide = std::iter::repeat_n("q".repeat(48), 32)
+        .collect::<Vec<_>>()
+        .join(",");
+    std::fs::write(&path, format!("{wide}\n{}", "z\n".repeat(1_999))).unwrap();
+    let view = preview_file_structured(&path).unwrap();
+    assert!(view.truncated);
+    assert!(view.lines.first().unwrap().contains("2000 rows"));
+    assert!(view.lines.last().unwrap().contains("truncated"));
+    assert!(view.lines.iter().map(String::len).sum::<usize>() <= 256 * 1024);
+    assert!(
+        view.lines
+            .iter()
+            .all(|s| unicode_width::UnicodeWidthStr::width(s.as_str()) <= 512)
+    );
+}
+
+#[test]
+fn raw_numbered_lines_preserve_control_escapes_unicode_and_precision() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("numbers.txt");
+    std::fs::write(
+        &path,
+        format!(
+            "{}⌘\t⇥\u{1b}a\u{7f}\u{80}\u{9f}\u{a0}\r\r\n",
+            "\n".repeat(9_999)
+        ),
+    )
+    .unwrap();
+    let rows = preview_file(&path).unwrap();
+    assert_eq!(rows.lines[0], "   1  ");
+    assert_eq!(
+        rows.lines[9_999],
+        "10000  ⌘\\t⇥\\u{1b}a\\u{7f}\\u{80}\\u{9f}\u{a0}\\r"
+    );
+    assert!(!rows.truncated);
+}
+
+#[test]
+fn raw_binary_hex_preserves_leading_zero_lowercase_spacing_and_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("bytes.bin");
+    std::fs::write(&path, (0..=255).collect::<Vec<u8>>()).unwrap();
+    let data = preview_file(&path).unwrap();
+    let expected = (0..=255)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(data.lines[1], format!("Hex preview: {expected}"));
+    assert!(!data.truncated);
+}
+
+#[test]
+fn structured_csv_keeps_blank_cells_quotes_and_unicode_across_record_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cells.csv");
+    std::fs::write(&path, "\"北,站\",\"a\"\"b\",\r\nx,\"\",z\r,\"💡\na\",").unwrap();
+    let rendered = preview_file_structured(&path).unwrap();
+    assert!(!rendered.truncated);
+    assert!(rendered.lines[0].contains("3 rows"));
+    assert!(rendered.lines[0].contains("3 columns"));
+    for (line, expected) in
+        rendered.lines[1..]
+            .iter()
+            .zip([["北,站", "a\"b", ""], ["x", "", "z"], ["", "💡\\na", ""]])
+    {
+        let values: Vec<_> = line.split(" | ").map(str::trim).collect();
+        assert_eq!(values, expected, "{line:?}");
+    }
+    for malformed in ["\"ok\"x,y", "a,\"unterminated", "a\"b,3", "\"unclosed\"\""] {
+        std::fs::write(&path, malformed).unwrap();
+        let fallback = preview_file_structured(&path).unwrap();
+        assert!(fallback.lines[0].contains("unavailable"), "{malformed:?}");
+        assert_eq!(fallback.lines[1], malformed);
+    }
+}

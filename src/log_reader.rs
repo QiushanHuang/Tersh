@@ -85,6 +85,20 @@ impl LogReader {
         Ok(reader)
     }
 
+    /// Only switch to notification-driven following at a verified EOF. Recheck
+    /// the *path* after arming to cover writes or rotation during registration.
+    pub(crate) fn watch_idle(
+        &self,
+        wake: &crate::wakeup::Wake,
+    ) -> Option<crate::wakeup::FileWatch> {
+        let guard = wake.watch(&self.file)?;
+        let metadata = fs::symlink_metadata(&self.path).ok()?;
+        (metadata.file_type().is_file()
+            && same_file(&self.identity, &metadata)
+            && metadata.len() == self.offset)
+            .then_some(guard)
+    }
+
     /// A paused reader performs no filesystem calls and preserves its offset.
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
@@ -141,6 +155,14 @@ impl LogReader {
         } else if self.status.starts_with("Read error:") {
             self.status = "Following; read recovered".to_string();
             changed = true;
+        } else if metadata.len() == self.offset {
+            // The name still resolves to the same regular file at EOF. Check
+            // identity and recovery first, even when the byte count matches.
+            return Ok(LogPoll {
+                changed: false,
+                bytes_read: 0,
+                has_more: false,
+            });
         }
         let bytes_read = self.read_chunk()?;
         let has_more = self.file.metadata()?.len() > self.offset;

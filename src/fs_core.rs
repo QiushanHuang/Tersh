@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::fmt::Write as _;
 use std::{
     ffi::{OsStr, OsString},
     fs,
@@ -37,6 +38,25 @@ impl FileEntry {
     pub fn from_path(path: PathBuf) -> Result<Self> {
         let metadata = fs::symlink_metadata(&path)
             .with_context(|| format!("failed to read metadata for {}", path.display()))?;
+        let raw_name = path
+            .file_name()
+            .map(OsStr::to_os_string)
+            .unwrap_or_else(|| path.as_os_str().to_os_string());
+        let name = display_os_str(&raw_name);
+        let name_lower = name.to_lowercase();
+
+        Ok(Self::from_parts(
+            path, raw_name, name, name_lower, &metadata,
+        ))
+    }
+
+    fn from_parts(
+        path: PathBuf,
+        raw_name: OsString,
+        name: String,
+        name_lower: String,
+        metadata: &fs::Metadata,
+    ) -> Self {
         let file_type = metadata.file_type();
         let kind = if file_type.is_dir() {
             FileKind::Directory
@@ -52,14 +72,7 @@ impl FileEntry {
         } else {
             None
         };
-        let raw_name = path
-            .file_name()
-            .map(OsStr::to_os_string)
-            .unwrap_or_else(|| path.as_os_str().to_os_string());
-        let name = display_os_str(&raw_name);
-        let name_lower = name.to_lowercase();
-
-        Ok(Self {
+        Self {
             path,
             raw_name,
             name,
@@ -69,7 +82,21 @@ impl FileEntry {
             readonly: metadata.permissions().readonly(),
             modified: metadata.modified().ok(),
             symlink_target,
-        })
+        }
+    }
+
+    pub(crate) fn by_kind_name(a: &Self, b: &Self) -> std::cmp::Ordering {
+        fn rank(kind: FileKind) -> usize {
+            match kind {
+                FileKind::Directory => 0,
+                FileKind::Symlink => 1,
+                FileKind::File => 2,
+                FileKind::Other => 3,
+            }
+        }
+        rank(a.kind)
+            .cmp(&rank(b.kind))
+            .then_with(|| a.name_lower.cmp(&b.name_lower))
     }
 
     pub fn kind_marker(&self) -> &'static str {
@@ -91,6 +118,19 @@ pub fn read_dir_entries_with_diagnostics(
     show_hidden: bool,
     filter: &str,
 ) -> Result<DirectoryEntries> {
+    let mut snapshot = scan_directory(path, show_hidden, filter, |_| {})?;
+    snapshot.entries.sort_by(FileEntry::by_kind_name);
+    Ok(snapshot)
+}
+
+/// Emit metadata in the exact order of successful rows. The interactive
+/// reader can retain device/inode without reopening or restatting a path.
+pub(crate) fn scan_directory(
+    path: &Path,
+    show_hidden: bool,
+    filter: &str,
+    mut capture: impl FnMut(&fs::Metadata),
+) -> Result<DirectoryEntries> {
     let mut entries = Vec::new();
     let mut skipped = 0;
     let filter = filter.to_lowercase();
@@ -102,33 +142,27 @@ pub fn read_dir_entries_with_diagnostics(
                 continue;
             }
         };
-        let name = display_os_str(&entry.file_name());
-        if !show_hidden && name.starts_with('.') {
+        let raw_name = entry.file_name();
+        if !show_hidden && raw_name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let name = display_os_str(&raw_name);
+        let name_lower = name.to_lowercase();
+        if !filter.is_empty() && !name_lower.contains(&filter) {
+            continue;
+        }
+        let mut file_path = PathBuf::with_capacity(path.as_os_str().len() + 1 + raw_name.len());
+        file_path.push(path);
+        file_path.push(&raw_name);
+        let Ok(metadata) = fs::symlink_metadata(&file_path) else {
+            skipped += 1;
             continue;
         };
-        if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
-            continue;
-        }
-        match FileEntry::from_path(entry.path()) {
-            Ok(entry) => entries.push(entry),
-            Err(_) => skipped += 1,
-        }
+        capture(&metadata);
+        entries.push(FileEntry::from_parts(
+            file_path, raw_name, name, name_lower, &metadata,
+        ));
     }
-    entries.sort_by(|a, b| {
-        let ak = match a.kind {
-            FileKind::Directory => 0,
-            FileKind::Symlink => 1,
-            FileKind::File => 2,
-            FileKind::Other => 3,
-        };
-        let bk = match b.kind {
-            FileKind::Directory => 0,
-            FileKind::Symlink => 1,
-            FileKind::File => 2,
-            FileKind::Other => 3,
-        };
-        ak.cmp(&bk).then_with(|| a.name_lower.cmp(&b.name_lower))
-    });
     Ok(DirectoryEntries { entries, skipped })
 }
 
@@ -137,23 +171,37 @@ pub fn display_os_str(value: &OsStr) -> String {
 }
 
 pub fn display_path(path: &Path) -> String {
-    escape_display(&path.display().to_string())
+    display_os_str(path.as_os_str())
 }
 
 pub fn escape_display(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            ch if ch.is_control() => {
-                escaped.push_str(&format!("\\u{{{:x}}}", ch as u32));
-            }
-            ch => escaped.push(ch),
-        }
+    escaped_text(value).into_owned()
+}
+
+/// Borrow ordinary content so callers can compose a numbered line without
+/// allocating a second String. Cc controls are ASCII or C1 (U+0080..U+009F),
+/// whose UTF-8 leading byte is 0xc2. A possible hit still uses is_control().
+pub(crate) fn escaped_text(value: &str) -> std::borrow::Cow<'_, str> {
+    if !value.bytes().any(|b| b.is_ascii_control() || b == 0xc2) {
+        return std::borrow::Cow::Borrowed(value);
     }
-    escaped
+    let mut output = String::with_capacity(value.len());
+    let mut start = 0;
+    for (i, ch) in value.char_indices() {
+        if !ch.is_control() {
+            continue;
+        }
+        output.push_str(&value[start..i]);
+        match ch {
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            _ => write!(output, "\\u{{{:x}}}", ch as u32).expect("writing to a String"),
+        }
+        start = i + ch.len_utf8();
+    }
+    output.push_str(&value[start..]);
+    std::borrow::Cow::Owned(output)
 }
 
 pub fn format_size(size: u64) -> String {

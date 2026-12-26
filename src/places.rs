@@ -5,11 +5,13 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const PLACE_LIMIT: usize = 128;
 const BYTE_LIMIT: usize = 64 * 1024;
+const VISIT_QUIET: Duration = Duration::from_millis(250);
+const VISIT_MAX_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -21,12 +23,39 @@ pub struct Place {
     pub last_used: u64,
 }
 
+/// One rollback snapshot, never a queue of directory visits.
+#[derive(Debug)]
+struct VisitBatch {
+    committed: Vec<Place>,
+    due: Instant,
+    limit: Instant,
+}
+
+impl VisitBatch {
+    fn new(committed: Vec<Place>, now: Instant) -> Self {
+        Self {
+            committed,
+            due: now + VISIT_QUIET,
+            limit: now + VISIT_MAX_DELAY,
+        }
+    }
+
+    fn extend(&mut self, now: Instant) {
+        // A visit arriving on an already due tick cannot postpone it.
+        if now < self.due {
+            self.due = (now + VISIT_QUIET).min(self.limit);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Places {
     entries: Vec<Place>,
     file: Option<PathBuf>,
     original: Option<Vec<u8>>,
     enabled: bool,
+    batch_visits: bool,
+    pending: Option<VisitBatch>,
 }
 
 impl Places {
@@ -36,6 +65,8 @@ impl Places {
             file: None,
             original: None,
             enabled: true,
+            batch_visits: false,
+            pending: None,
         }
     }
     pub fn disabled() -> Self {
@@ -87,6 +118,8 @@ impl Places {
             file: Some(path),
             original,
             enabled: true,
+            batch_visits: false,
+            pending: None,
         })
     }
     pub fn recent(&self, host: &str, identity: &str) -> Vec<&Place> {
@@ -103,6 +136,32 @@ impl Places {
         });
         entries
     }
+    /// Only the interactive file workbench opts in and drives the timer.
+    /// Other callers, including cluster launches, persist visits immediately.
+    pub(crate) fn enable_visit_batching(&mut self) {
+        self.batch_visits = self.enabled && self.file.is_some();
+    }
+
+    pub(crate) fn next_save(&self, now: Instant) -> Option<Duration> {
+        self.pending
+            .as_ref()
+            .map(|batch| batch.due.saturating_duration_since(now))
+    }
+
+    pub(crate) fn flush_if_due(&mut self, now: Instant) -> Result<()> {
+        if self.pending.as_ref().is_some_and(|batch| batch.due <= now) {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        if let Some(batch) = self.pending.take() {
+            self.save_or_rollback(batch.committed)?;
+        }
+        Ok(())
+    }
+
     pub fn visit(&mut self, host: &str, identity: &str, path: &Path) -> Result<()> {
         self.change(host, identity, path, false)
     }
@@ -164,32 +223,42 @@ impl Places {
                 bail!("Pinned places exceed the 64 KiB state limit");
             }
         }
-        if let Err(e) = self.save() {
-            self.entries = old;
-            return Err(e);
+        if !pin && self.batch_visits {
+            let at = Instant::now();
+            if let Some(batch) = &mut self.pending {
+                batch.extend(at);
+            } else {
+                self.pending = Some(VisitBatch::new(old, at));
+            }
+            return Ok(());
         }
-        Ok(())
+        self.save_or_rollback(old)
     }
     pub fn remove(&mut self, host: &str, identity: &str, path: &Path) -> Result<()> {
         let old = self.entries.clone();
         self.entries
             .retain(|p| !(p.host == host && p.identity == identity && p.path == path));
-        if let Err(e) = self.save() {
-            self.entries = old;
-            return Err(e);
-        }
-        Ok(())
+        self.save_or_rollback(old)
     }
     pub fn clear_recent(&mut self, host: &str, identity: &str) -> Result<()> {
         let old = self.entries.clone();
         self.entries
             .retain(|p| p.pinned || p.host != host || p.identity != identity);
-        if let Err(e) = self.save() {
-            self.entries = old;
-            return Err(e);
+        self.save_or_rollback(old)
+    }
+
+    /// An explicit edit commits the pending visits and the edit together.
+    /// A failed write abandons that whole batch, including its deadline, so
+    /// neither a later timer nor shutdown can replay a rejected snapshot.
+    fn save_or_rollback(&mut self, old: Vec<Place>) -> Result<()> {
+        let rollback = self.pending.take().map_or(old, |batch| batch.committed);
+        if let Err(error) = self.save() {
+            self.entries = rollback;
+            return Err(error);
         }
         Ok(())
     }
+
     fn save(&mut self) -> Result<()> {
         let Some(path) = self.file.as_ref() else {
             return Ok(());
@@ -421,3 +490,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod batching_tests;

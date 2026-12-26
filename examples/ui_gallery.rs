@@ -19,6 +19,7 @@ fn export(name: &str, width: u16, height: u16, out: &Path, draw: impl FnOnce(&mu
         "text": cell.symbol(), "fg": format!("{:?}", cell.fg), "bg": format!("{:?}", cell.bg),
         "bold": cell.modifier.contains(ratatui::style::Modifier::BOLD),
         "reverse": cell.modifier.contains(ratatui::style::Modifier::REVERSED),
+        "underline": cell.modifier.contains(ratatui::style::Modifier::UNDERLINED),
     })).collect::<Vec<_>>();
     fs::write(
         out.join(format!("{name}.json")),
@@ -304,5 +305,145 @@ fn main() {
         tersh::ui::draw(f, &logs)
     });
     logs.handle_command(Command::Cancel);
+    export_file_flow(out, fixture.path());
     println!("Offline synthetic UI cell buffers: {}", out.display());
+}
+
+fn export_file_flow(out: &Path, root: &Path) {
+    let path = root.join("field-survey");
+    fs::create_dir(&path).unwrap();
+    for subdir in [
+        "archive",
+        "calibration",
+        "figures",
+        "notebooks",
+        "raw-data",
+        "reports",
+        "scripts",
+    ] {
+        fs::create_dir(path.join(subdir)).unwrap();
+    }
+    for (name, body) in [
+        ("channels.toml", "[channels]\nwind = 'm/s'\n"),
+        ("logger-2026-12-02.log", "08:30 station online\n"),
+        (
+            "observations.md",
+            "# North ridge\n\nMorning observations and calibration notes.\n",
+        ),
+        ("README.md", "# Field survey\n\nHourly weather readings.\n"),
+        ("stations.json", "{\"stations\": [\"north\",\"south\"]}\n"),
+        ("summary.txt", "24 samples per station\n"),
+        ("weather-2026-12-01.csv", "time,wind,rain\n07:00,1,0\n"),
+        ("weather-2026-12-03.csv", "time,wind,rain\n07:00,4,0\n"),
+        ("weather-notes.txt", "Wind speed in meters per second\n"),
+    ] {
+        fs::write(path.join(name), body).unwrap();
+    }
+    let mut csv = "Time,Site,Wind (m/s),Rain (mm),Temp (C)\n".to_owned();
+    for (hour, wind, rain, temp) in [
+        (6, 2.3, 0.0, 11.2),
+        (7, 2.8, 0.0, 11.4),
+        (8, 3.0, 0.0, 11.8),
+        (9, 3.1, 0.2, 12.6),
+        (10, 4.2, 0.5, 13.0),
+        (11, 5.1, 0.3, 13.6),
+        (12, 4.7, 0.0, 14.2),
+        (13, 3.3, 0.0, 14.8),
+        (14, 2.6, 0.0, 15.1),
+        (15, 2.7, 0.0, 15.3),
+        (16, 1.9, 0.0, 14.7),
+        (17, 1.3, 0.0, 14.5),
+        (18, 0.8, 0.0, 13.1),
+        (19, 0.5, 0.0, 12.0),
+    ] {
+        csv.push_str(&format!(
+            "{hour:02}:00,North,{wind:.1},{rain:.1},{temp:.1}\n"
+        ));
+    }
+    fs::write(path.join("weather-2026-12-02.csv"), csv).unwrap();
+    let mut app = App::new(path.clone()).unwrap();
+    app.set_place_scope("station-07".into(), "synthetic".into());
+    for i in 0..app.entries().len() {
+        let name = &app.entries()[i].name;
+        if name.starts_with("weather-2026") {
+            let stop = name.ends_with("02.csv");
+            app.handle_command(Command::ToggleSelect);
+            if stop {
+                break;
+            }
+        }
+        app.handle_command(Command::Down);
+    }
+    app.handle_command(Command::ToggleStructured);
+    export("workbench-survey", 128, 25, out, |f| {
+        tersh::ui::draw(f, &app)
+    });
+    export("survey-phone", 40, 18, out, |f| tersh::ui::draw(f, &app));
+    app.handle_command(Command::OpenFilter);
+    for c in "weather".chars() {
+        app.handle_command(Command::Input(c));
+    }
+    export("filter-phone", 40, 12, out, |f| tersh::ui::draw(f, &app));
+    app.handle_command(Command::Cancel);
+    app.handle_command(Command::OpenActions);
+    export("picker", 92, 21, out, |f| tersh::ui::draw(f, &app));
+    for c in "copy path".chars() {
+        app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+    }
+    export("picker-search", 40, 10, out, |f| tersh::ui::draw(f, &app));
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    app.handle_command(Command::PermanentDelete);
+    for c in "del".chars() {
+        app.handle_command(Command::Input(c));
+    }
+    export("delete-phone", 40, 10, out, |f| tersh::ui::draw(f, &app));
+    app.handle_command(Command::Cancel);
+    app.handle_command(Command::ClearSelection);
+    app.handle_command(Command::Rename);
+    for _ in 0..4 {
+        app.handle_key(KeyEvent::from(KeyCode::Left));
+    }
+    export("rename", 80, 14, out, |f| tersh::ui::draw(f, &app));
+    app.handle_command(Command::Cancel);
+    for n in 1..=12 {
+        fs::write(
+            path.join("archive")
+                .join(format!("weather-2026-{n:02}.csv")),
+            "",
+        )
+        .unwrap();
+    }
+    app.handle_command(Command::First);
+    export("folder-preview", 96, 21, out, |f| tersh::ui::draw(f, &app));
+
+    let recordings = path.join("raw-data");
+    for sample in 1..=96 {
+        fs::write(
+            recordings.join(format!("station-07-sample-{sample:03}.csv")),
+            "wind,rain,temp\n6.2,0.2,14.7\n",
+        )
+        .unwrap();
+    }
+    let mut batch = App::new_async(recordings).unwrap();
+    batch.set_place_scope("station-07".into(), "synthetic".into());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while batch.directory_loading() || batch.preview_loading() {
+        batch.poll_readers();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    batch.handle_command(Command::SelectAll);
+    batch.handle_command(Command::CopyTo);
+    for c in "../archive".chars() {
+        batch.handle_command(Command::Input(c));
+    }
+    batch.handle_command(Command::Submit);
+    // The UI alone can accept a finished check and start a copy. Draw the
+    // actual first frame synchronously and cancel without accepting it.
+    assert_eq!(batch.mode(), tersh::app::Mode::CheckingTransfer);
+    for (name, width, height) in [("checking-copy", 94, 18), ("checking-phone", 40, 12)] {
+        export(name, width, height, out, |f| tersh::ui::draw(f, &batch));
+    }
+    batch.handle_command(Command::Cancel);
+    assert!(!batch.job_active());
 }

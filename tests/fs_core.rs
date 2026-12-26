@@ -21,3 +21,20 @@ fn directory_entries_cache_lowercase_names_for_filtering_and_sorting() {
     assert_eq!(entries[0].name, "Alpha.TXT");
     assert_eq!(entries[0].name_lower, "alpha.txt");
 }
+
+#[test]
+fn escaped_text_matches_the_complete_unicode_control_set() {
+    let input: String = (1..=255).filter_map(char::from_u32).collect();
+    let mut expected = String::new();
+    for ch in input.chars() {
+        match ch {
+            '\t' => expected.push_str("\\t"),
+            '\r' => expected.push_str("\\r"),
+            '\n' => expected.push_str("\\n"),
+            ch if ch.is_control() => expected.push_str(&format!("\\u{{{:x}}}", ch as u32)),
+            ch => expected.push(ch),
+        }
+    }
+    assert_eq!(escape_display(&input), expected);
+    assert_eq!(escape_display("测试 👩‍🔬\u{200d}\0"), "测试 👩‍🔬\u{200d}\\u{0}");
+}

@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.5.0 - 2026-12-26
+
+[Release notes · 更新说明](docs/releases/v1.5.0.md) · [Design and local measurements · 设计与实测](docs/workbench-optimization.md)
+
+### Added
+
+- Edit paths and filenames in place, search actions by multiple words and preview bounded directory samples. File filters preserve focus and can be cancelled without losing prior marks.
+- Show a cancellable destination check for transfers of 64 or more top-level items. Keep the source list, target and effective cancel key visible during the check.
+- Add a looping terminal demonstration, a static alternative and separate English and Simplified Chinese getting-started guides.
+
+### Changed
+
+- Show distinguishing filename parts on narrow screens, page through wrapped previews by visible rows, and keep task outcomes and device identities visible when scrolling.
+- Reuse directory metadata and the most recent filter result. Reduce work in CSV and text previews, key bursts, large host searches, help and task pages.
+- Wake the UI on worker completion. Follow quiet local files with notifications on macOS, retaining timed checks for path changes and other filesystems.
+- Batch ordinary recent-directory saves with a one-second deadline. Explicit changes and normal exit flush pending saves. Abrupt termination may lose the most recent unsaved visits.
+
+### Fixed
+
+- Prevent delayed refreshes from silently retargeting actions or invalidating the current search and selection. Respect explicit keybindings and keep queued input from crossing confirmation boundaries.
+- Validate observed sources, destination directories and approved conflicts. Do not silently recreate a lost destination. Refuse replacement of the source itself or another Unix hard link to it.
+- Preserve unrelated entries during interrupted directory copies. Check staged content before replacing an existing file and retain incomplete directories containing external changes.
+- Keep log updates consistent across pause, resume, rotation and a search started during the first read.
+
 ## v1.4.0 - 2026-11-20
 
 - Distribute a private device inventory with an explicit local identity or an unregistered observer. Inspect effective routes with `tersh --c --list-hosts`.

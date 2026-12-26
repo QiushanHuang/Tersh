@@ -14,16 +14,16 @@ use ratatui::{
 use std::{borrow::Cow, collections::BTreeMap};
 use unicode_width::UnicodeWidthStr;
 
-pub(crate) fn parent<'a>(app: &'a ClusterApp, host: &HostConfig) -> Option<&'a HostConfig> {
-    if host.kind() == HostKind::Local {
-        None
-    } else if let Some(jump) = host.proxy_jump() {
-        app.hosts()
-            .iter()
-            .find(|h| h.kind() == HostKind::Jump && h.alias() == jump)
-    } else {
-        app.hosts().iter().find(|h| h.kind() == HostKind::Local)
+pub(crate) fn is_child_of(child: &HostConfig, parent: &HostConfig) -> bool {
+    match (child.kind(), child.proxy_jump()) {
+        (HostKind::Local, _) => false,
+        (_, Some(alias)) => parent.kind() == HostKind::Jump && parent.alias() == alias,
+        (_, None) => parent.kind() == HostKind::Local,
     }
+}
+
+pub(crate) fn parent<'a>(app: &'a ClusterApp, host: &HostConfig) -> Option<&'a HostConfig> {
+    app.hosts().iter().find(|other| is_child_of(host, other))
 }
 
 struct Node<'a> {
@@ -244,14 +244,21 @@ fn draw_node(
 ) {
     let theme = style.theme;
     let state = state(app, node);
+    let expired = state == ConnectionState::Online && app.data_expired(node.alias());
     let status = if node.host.is_none() {
         ""
+    } else if expired {
+        "old data"
     } else if state == ConnectionState::Checking && node.depth == 0 && style.motion {
         ["| checking", "/ checking", "- checking", "\\ checking"][style.phase]
     } else {
         state.label()
     };
-    let status_style = theme.bold(state_tone(state));
+    let status_style = theme.bold(if expired {
+        Tone::Warn
+    } else {
+        state_tone(state)
+    });
     let marker = if selected { "> " } else { "  " };
     let name_style = if selected {
         theme.selected()

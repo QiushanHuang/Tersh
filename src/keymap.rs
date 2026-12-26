@@ -15,6 +15,14 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 const MAX_CONFIG_BYTES: u64 = 65_536;
 const MAX_CHORD_KEYS: usize = 4;
+const EDIT_KEYS: &[(&str, &str)] = &[
+    ("cursor_left", "Left"),
+    ("cursor_right", "Right"),
+    ("line_start", "Home"),
+    ("line_end", "End"),
+    ("delete_forward", "Delete"),
+    ("clear_before_cursor", "Ctrl+u"),
+];
 const MAX_BINDINGS_PER_ACTION: usize = 16;
 const MODAL_CONTEXTS: &[&str] = &[
     "preview",
@@ -141,6 +149,20 @@ impl Keymap {
             let target = merged
                 .get_mut(&context)
                 .with_context(|| format!("unknown keymap context {context:?}"))?;
+            if context == "input" {
+                // Existing configs can already use any of these single keys
+                // or chord prefixes. Only an implicit new default yields.
+                for &(action, default) in EDIT_KEYS {
+                    if !actions.0.contains_key(action) {
+                        let stroke = parse_stroke(default)?;
+                        if actions.0.values().flatten().any(|binding| {
+                            parse_sequence(binding).is_ok_and(|keys| keys.first() == Some(&stroke))
+                        }) {
+                            target.insert(action.into(), Vec::new());
+                        }
+                    }
+                }
+            }
             for (action, keys) in actions.0 {
                 if !target.contains_key(&action) {
                     bail!("unknown action {action:?} in context {context:?}");
@@ -231,6 +253,15 @@ impl Keymap {
             .get(action)?
             .first()
             .map(|binding| binding.label.clone())
+    }
+
+    pub(crate) fn labels_for(&self, context: &str, action: &str) -> impl Iterator<Item = &str> {
+        self.contexts
+            .get(context)
+            .and_then(|map| map.get(action))
+            .into_iter()
+            .flatten()
+            .map(|binding| binding.label.as_str())
     }
 
     /// Stable action-ID order, including disabled actions with empty key lists.
@@ -651,7 +682,15 @@ fn default_config() -> Config {
         ("log", log),
         ("files", files),
         ("preview", preview),
-        ("input", input.clone()),
+        ("input", {
+            let mut fields = input.clone();
+            fields.extend(
+                EDIT_KEYS
+                    .iter()
+                    .map(|&(id, key)| (id.into(), vec![key.into()])),
+            );
+            fields
+        }),
         ("help", help),
         ("actions", actions),
         ("cluster", cluster),

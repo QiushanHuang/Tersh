@@ -24,8 +24,29 @@ cargo run --example ui_gallery -- target/ui-gallery
 python3 scripts/render-gallery.py target/ui-gallery
 ```
 
+The README animation uses synthetic data. Rebuild the GIF and static opening
+frame with `python3 scripts/render-banner.py` using Pillow and the fonts listed
+in the script. For a review copy, pass `--output target/banner-preview`.
+The renderer checks the loop flag, total duration and first/last frame match.
+
 `scripts/verify-workflow-pty.py` exercises real terminal workflows on local
 macOS using temporary fixtures. It must not be pointed at real project data.
+
+For a local performance comparison, retain two separate release binaries.
+The paired harness alternates their order on the same temporary fixtures.
+It never contacts configured hosts. The default run creates 100,000 empty
+files, writes temporary copies and takes several minutes.
+
+```sh
+cargo build --locked --release --bin tersh
+python3 scripts/verify-product-pty.py target/release/tersh target/product-pty.json
+python3 scripts/compare-workbench.py /path/to/previous/tersh target/release/tersh target/paired.json --rounds 4 --runs 30
+```
+
+Use `--cases small files typing copy hosts` or `--cases log` to isolate a
+workload. Compare the medians of the per-round measurements. Separate time to
+the first matching screen from time to completed work. Darwin child-process
+energy counters exclude the terminal emulator and the rest of the machine.
 
 ## What to preserve
 

@@ -376,39 +376,49 @@ pub fn footer_compact(width: u16, threshold: u16) -> bool {
     }
 }
 
-/// Draw an append-only query field with its insertion point inside the visible row.
+/// Single-line searches in the action picker and host views append at the end.
 pub fn draw_query(frame: &mut Frame, area: Rect, theme: Theme, prompt: &str, value: &str) {
-    use unicode_width::UnicodeWidthStr;
+    draw_field(frame, area, theme, prompt, value, "");
+}
 
+/// Work in display cells. Keep the insertion point inside the field and
+/// reserve nearby text on the right when editing the middle of a long path.
+pub(crate) fn draw_field(
+    frame: &mut Frame,
+    area: Rect,
+    theme: Theme,
+    prompt: &str,
+    before: &str,
+    after: &str,
+) {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
     if area.is_empty() {
         return;
     }
     let width = usize::from(area.width);
     let prompt = if prompt.width() < width { prompt } else { "" };
-    let available = width - prompt.width() - 1;
-    let text = Span::raw(value);
-    let mut visible_width: usize = text
-        .styled_graphemes(Style::default())
-        .map(|g| g.symbol.width())
-        .sum();
-    let mut start = 0;
-    if visible_width > available {
-        for grapheme in text.styled_graphemes(Style::default()) {
-            start += grapheme.symbol.len();
-            visible_width = visible_width.saturating_sub(grapheme.symbol.width());
-            if visible_width <= available {
-                break;
-            }
+    let room = width - prompt.width();
+    let right = after.width().min((room / 3).max(2)).clamp(1, room);
+    let mut start = before.len();
+    let mut left = 0;
+    for g in before.graphemes(true).rev() {
+        let w = g.width();
+        if left + w > room - right {
+            break;
         }
+        start -= g.len();
+        left += w;
     }
     frame.render_widget(
         Line::from(vec![
             Span::styled(prompt, theme.bold(Tone::Accent)),
-            Span::raw(&value[start..]),
+            Span::raw(&before[start..]),
+            Span::raw(after),
         ]),
         Rect::new(area.x, area.y, area.width, 1),
     );
-    frame.set_cursor_position((area.x + (prompt.width() + visible_width) as u16, area.y));
+    frame.set_cursor_position((area.x + (prompt.width() + left) as u16, area.y));
 }
 
 pub fn section_line(theme: Theme, label: &'static str) -> Line<'static> {
@@ -423,6 +433,10 @@ pub fn kv_line(theme: Theme, key: &'static str, value: impl Into<String>) -> Lin
 }
 
 pub fn footer_line(theme: Theme, text: &str) -> Line<'static> {
+    style_footer_row(theme, text, true)
+}
+
+fn style_footer_row(theme: Theme, text: &str, primary: bool) -> Line<'static> {
     let mut spans = Vec::new();
     for (index, raw_segment) in text.split('|').enumerate() {
         if index > 0 {
@@ -430,7 +444,7 @@ pub fn footer_line(theme: Theme, text: &str) -> Line<'static> {
         }
         let segment = raw_segment.trim().to_string();
         let lower = segment.to_ascii_lowercase();
-        let style = if index == 0 {
+        let style = if primary && index == 0 {
             theme.chip_tone(ChipTone::Accent)
         } else if lower.contains("^c")
             || lower.contains("delete")
@@ -441,7 +455,7 @@ pub fn footer_line(theme: Theme, text: &str) -> Line<'static> {
         } else if lower.contains("^g")
             || lower.contains("esc")
             || lower.contains("cancel")
-            || lower.contains("back")
+            || lower.ends_with(" back")
         {
             theme.style(Tone::Warn)
         } else if lower.starts_with("next:") {
@@ -458,14 +472,37 @@ pub fn footer_paragraph(theme: Theme, text: &str) -> Paragraph<'static> {
     Paragraph::new(footer_line(theme, text)).block(base_block().borders(Borders::TOP))
 }
 
+// One terminal capability lookup per frame. Keep changes to terminal
+// profiles visible to the next frame and to callers outside a render pass.
+thread_local! {
+    static FRAME_RGB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn with_frame_colors(theme: Theme, draw: impl FnOnce()) {
+    if theme != Theme::Btop {
+        return draw();
+    }
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FRAME_RGB.set(self.0);
+        }
+    }
+    let _restore = Restore(FRAME_RGB.replace(Some(terminal_rgb())));
+    draw();
+}
+
+fn supports_btop_rgb(theme: Theme) -> bool {
+    theme == Theme::Btop && FRAME_RGB.get().unwrap_or_else(terminal_rgb)
+}
+
 // Ghostty draws block elements flush to the cell edges and may render light
 // shade as alpha coverage. Use explicit gaps and dots for the desktop meter.
-fn supports_btop_rgb(theme: Theme) -> bool {
-    theme == Theme::Btop
-        && (std::env::var("TERM_PROGRAM").is_ok_and(|s| s.eq_ignore_ascii_case("ghostty"))
-            || std::env::var("TERM").as_deref() == Ok("xterm-ghostty")
-            || std::env::var("COLORTERM")
-                .is_ok_and(|s| matches!(s.to_ascii_lowercase().as_str(), "truecolor" | "24bit")))
+fn terminal_rgb() -> bool {
+    std::env::var("TERM_PROGRAM").is_ok_and(|s| s.eq_ignore_ascii_case("ghostty"))
+        || std::env::var("TERM").as_deref() == Ok("xterm-ghostty")
+        || std::env::var("COLORTERM")
+            .is_ok_and(|s| s.eq_ignore_ascii_case("truecolor") || s.eq_ignore_ascii_case("24bit"))
 }
 
 fn chart_style(theme: Theme, tone: Tone, truecolor: bool) -> Style {
@@ -639,6 +676,13 @@ pub fn footer_rows(theme: Theme, text: &str, width: u16, rows: usize) -> Vec<Lin
             || segment.ends_with(" paste")
             || segment.ends_with(" open")
             || segment.ends_with(" view")
+            || segment.ends_with(" run")
+            || segment.ends_with(" apply")
+            || segment.ends_with(" confirm")
+            || segment.ends_with(" restore")
+            || segment.ends_with(" find")
+            || segment.ends_with(" resume")
+            || segment.ends_with(" pause")
         {
             0
         } else if segment.ends_with(" actions") {
@@ -664,7 +708,8 @@ pub fn footer_rows(theme: Theme, text: &str, width: u16, rows: usize) -> Vec<Lin
     }
     content
         .iter()
-        .map(|line| footer_line(theme, line))
+        .enumerate()
+        .map(|(row, line)| style_footer_row(theme, line, row == 0))
         .collect()
 }
 

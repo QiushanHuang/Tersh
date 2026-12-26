@@ -1,5 +1,7 @@
 use crate::{
-    cluster::{ClusterApp, ClusterMode, ConnectionState, HostKind, HostSnapshot, ProbeReport},
+    cluster::{
+        ClusterApp, ClusterMode, ConnectionState, HostKind, HostSnapshot, HostSort, ProbeReport,
+    },
     theme::{
         Theme, Tone, base_block, chip, draw_query, footer_compact, footer_height, footer_rows,
         kv_line, panel_block, resource_bar, section_line,
@@ -10,7 +12,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -20,6 +22,10 @@ pub fn draw(frame: &mut Frame, app: &ClusterApp) {
 
 pub(crate) fn draw_in(frame: &mut Frame, area: Rect, app: &ClusterApp) {
     let theme = Theme::current();
+    crate::theme::with_frame_colors(theme, || draw_page(frame, area, app, theme));
+}
+
+fn draw_page(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -29,10 +35,29 @@ pub(crate) fn draw_in(frame: &mut Frame, area: Rect, app: &ClusterApp) {
         ])
         .split(area);
 
+    if app.mode() == ClusterMode::Places {
+        draw_places(
+            frame,
+            Rect::new(area.x, area.y, area.width, rows[2].y.saturating_sub(area.y)),
+            app,
+            theme,
+        );
+        draw_footer(frame, rows[2], app, theme);
+        return;
+    }
     if app.mode() == ClusterMode::Filter {
         draw_filter(frame, rows[0], app, theme);
     } else {
         draw_header(frame, rows[0], app, theme);
+    }
+    if let Some(menu) = app.actions() {
+        let scope = app
+            .selected_host()
+            .filter(|_| menu.can_run())
+            .map(|host| ascii_safe(host.alias()));
+        crate::actions::draw_in_page(frame, rows[1], menu, theme, scope.as_deref());
+        draw_footer(frame, rows[2], app, theme);
+        return;
     }
     if app.mode() == ClusterMode::Hardware {
         draw_hardware(frame, rows[1], app, theme);
@@ -94,95 +119,83 @@ pub(crate) fn draw_in(frame: &mut Frame, area: Rect, app: &ClusterApp) {
             rect,
         );
     }
-    if app.mode() == ClusterMode::Places {
-        draw_places(frame, area, app, theme);
-    }
-    if let Some(menu) = app.actions() {
-        crate::actions::draw(frame, area, menu, theme);
-    }
 }
 
 fn draw_places(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
-    let rect = centered_rect(96, 88, area);
-    let mut lines = vec![Line::from(format!(
-        "Find host/path: {}",
-        crate::fs_core::escape_display(app.place_query())
-    ))];
-    lines.push(Line::from(if app.places_enabled() {
-        format!(
-            "{} opens the shown host and directory",
-            cluster_key(app, "places", "submit")
-        )
-    } else {
-        "History disabled; configured directories remain available".into()
-    }));
-    let capacity = rect.height.saturating_sub(6) as usize;
-    let start = visible_start(app.place_cursor(), app.place_choices().len(), capacity);
-    for (index, place) in app
-        .place_choices()
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(capacity)
-    {
-        let line = format!(
-            "{} {} {} {} {}",
-            if index == app.place_cursor() {
-                ">"
-            } else {
-                " "
-            },
-            if place.pinned { "*" } else { " " },
-            if !place.valid {
-                "[invalid]"
-            } else if place.configured {
-                "[config]"
-            } else {
-                "[recent]"
-            },
-            place.host,
-            place.path.display()
-        );
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(&ascii_safe(&line), rect.width.saturating_sub(2) as usize),
-            if index == app.place_cursor() {
-                theme.selected()
-            } else if !place.valid {
-                theme.danger()
-            } else {
-                theme.fg(theme.palette().text)
-            },
-        )));
+    let choices = app.visible_places();
+    let block = panel_block(
+        theme,
+        format!("Places | {} shown | * pinned", choices.len()),
+        Tone::Active,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
     }
-    if app.place_choices().is_empty() {
-        lines.push(Line::from(
-            "Set an absolute host workdir, or save a local workbench place.",
+    let width = usize::from(inner.width);
+    draw_query(
+        frame,
+        Rect::new(inner.x, inner.y, inner.width, 1),
+        theme,
+        "Find host/path: ",
+        &crate::fs_core::escape_display(app.place_query()),
+    );
+    let mut rows = Vec::new();
+    if let Some(message) = app.place_message() {
+        rows.push(Line::styled(
+            truncate_to_width(&ascii_safe(message), width),
+            theme.style(Tone::Warn),
+        ));
+    } else if !app.places_enabled() {
+        rows.push(Line::styled(
+            "History off. Configured paths remain.",
+            theme.style(Tone::Muted),
         ));
     }
-    if let Some(message) = app.place_message() {
-        lines.push(Line::from(Span::styled(
-            ascii_safe(message),
-            theme.fg(theme.palette().warn),
-        )));
+    if choices.len() == 0 {
+        rows.push(Line::from(if app.place_query().is_empty() {
+            "Set an absolute host workdir"
+        } else {
+            "No matching places"
+        }));
     }
-    lines.push(Line::from(format!(
-        "{} pin | {} remove | {} clear recent",
-        cluster_key(app, "places", "pin_place"),
-        cluster_key(app, "places", "remove_place"),
-        cluster_key(app, "places", "clear_recent")
-    )));
-    frame.render_widget(Clear, rect);
+    let capacity = usize::from(inner.height - 1).saturating_sub(rows.len());
+    let start = visible_start(app.place_cursor(), choices.len(), capacity);
+    for (i, place) in choices.enumerate().skip(start).take(capacity) {
+        let focused = i == app.place_cursor();
+        let source = if !place.valid {
+            "[invalid]"
+        } else if place.configured {
+            "[config]"
+        } else {
+            "[recent]"
+        };
+        let alias = short_alias(
+            &ascii_safe(&place.host),
+            width.saturating_sub(23).clamp(5, 32),
+        );
+        let prefix = format!(
+            "{} {} {source} {alias} ",
+            if focused { ">" } else { " " },
+            if place.pinned { "*" } else { " " }
+        );
+        let path = crate::ui::compact_display_path(
+            &ascii_safe(&place.path.to_string_lossy()),
+            width.saturating_sub(prefix.width()),
+        );
+        let style = if focused {
+            theme.selected()
+        } else if !place.valid {
+            theme.danger()
+        } else {
+            theme.style(Tone::Text)
+        };
+        rows.push(Line::styled(format!("{prefix}{path}"), style));
+    }
     frame.render_widget(
-        Paragraph::new(lines).block(panel_block(
-            theme,
-            format!(
-                "Places {} | {} back",
-                app.place_choices().len(),
-                cluster_key(app, "places", "cancel")
-            ),
-            Tone::Active,
-        )),
-        rect,
+        Paragraph::new(rows),
+        Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1),
     );
 }
 
@@ -211,11 +224,12 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
     let palette = theme.palette();
     let compact = area.width < 60;
     let mut spans = Vec::new();
+    let [online, stale, failed, checking] = app.status_counts();
     for (label, count, color) in [
-        ("OK", app.online_count(), palette.ok),
-        ("OLD", app.stale_count(), palette.warn),
-        ("FAIL", app.failed_count(), palette.danger),
-        ("CHK", app.checking_count(), palette.accent),
+        ("OK", online, palette.ok),
+        ("OLD", stale, palette.warn),
+        ("FAIL", failed, palette.danger),
+        ("CHK", checking, palette.accent),
     ] {
         let value = match (label, count, compact) {
             ("CHK", 0, false) => format!("0/{}", app.hosts().len()),
@@ -305,7 +319,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
 }
 
 fn draw_body(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
-    if area.width >= 100 {
+    if app.selected_host().is_none() || (area.width < 100 && area.height < 11) {
+        // Never give the dashboard the only row that can identify the target.
+        draw_hosts(frame, area, app, theme);
+    } else if area.width >= 100 {
         let columns = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(area);
         let list = columns[0];
@@ -367,8 +384,109 @@ fn draw_body(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
         }
         draw_dashboard(frame, rows[1], app, theme, false);
     } else {
-        draw_hosts(frame, area, app, theme);
+        let spare = usize::from(area.height).saturating_sub(app.visible_count() + 3);
+        if spare >= 5 {
+            // Only occupy space left after every matching row has been shown.
+            let rows =
+                Layout::vertical([Constraint::Min(4), Constraint::Length(spare.min(7) as u16)])
+                    .split(area);
+            draw_hosts(frame, rows[0], app, theme);
+            draw_target(frame, rows[1], app, theme);
+        } else {
+            draw_hosts(frame, area, app, theme);
+        }
     }
+}
+
+/// The active device and its data status stay visible while paging through
+/// diagnostics. Reserve status width before abbreviating long aliases.
+fn selected_block(
+    app: &ClusterApp,
+    theme: Theme,
+    title: &str,
+    width: u16,
+    tone: Tone,
+) -> (Block<'static>, Option<String>) {
+    let Some(host) = app.selected_host() else {
+        return (panel_block(theme, title, tone), None);
+    };
+    let state = app
+        .selected_snapshot()
+        .map_or(ConnectionState::Unknown, |s| s.connection);
+    let expired = app.data_expired(host.alias()) && state == ConnectionState::Online;
+    let status = if expired {
+        "online / old"
+    } else {
+        state.label()
+    };
+    let prefix = if title.is_empty() {
+        String::new()
+    } else {
+        format!("{title} | ")
+    };
+    let space = usize::from(width).saturating_sub(prefix.len() + status.len() + 5);
+    let alias = ascii_safe(host.alias());
+    let block = base_block()
+        .borders(Borders::ALL)
+        .border_style(theme.style(tone))
+        .title(Line::from(vec![
+            Span::styled(prefix, theme.bold(tone)),
+            Span::styled(short_alias(&alias, space), theme.bold(Tone::Path)),
+            Span::styled(" | ", theme.style(Tone::Separator)),
+            Span::styled(
+                status,
+                if expired {
+                    theme.style(Tone::Warn)
+                } else {
+                    state_style(theme, state)
+                },
+            ),
+        ]));
+    (block, (alias.width() > space).then_some(alias))
+}
+
+fn draw_target(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
+    let Some(host) = app.selected_host() else {
+        return;
+    };
+    let snapshot = app.selected_snapshot();
+    let width = usize::from(area.width.saturating_sub(2));
+    let mut lines = Vec::new();
+    let mut push = |key: &'static str, value: &str| {
+        let room = width.saturating_sub(key.len() + 2);
+        lines.push(kv_line(
+            theme,
+            key,
+            truncate_to_width(&ascii_safe(value), room),
+        ));
+    };
+    if host.kind() == HostKind::Local {
+        push("Local", host.address());
+    } else {
+        push("SSH", host.ssh_target());
+        if let Some(jump) = host.proxy_jump() {
+            push("Via", jump);
+        }
+    }
+    if let Some(error) = snapshot.and_then(|s| s.error.as_deref()) {
+        push("Error", error);
+    } else if let Some(reason) = app.attention_reason(host.alias()) {
+        push("Attention", &reason);
+    }
+    push("Role", host.role());
+    if let Some(load) = snapshot.and_then(|s| s.report.cpu_load.as_deref()) {
+        push("CPU load", load);
+    }
+    if let Some(dir) = host.workdir() {
+        push("Tersh dir", dir);
+    }
+    if let Some(age) = app.data_age(host.alias()) {
+        push("Age at draw", &format!("{}s", age.as_secs()));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(selected_block(app, theme, "", area.width, Tone::Inactive).0),
+        area,
+    );
 }
 
 fn draw_host_trends(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
@@ -427,7 +545,7 @@ fn draw_selected_usage(frame: &mut Frame, gauges: Rect, app: &ClusterApp, theme:
         return;
     };
     let snapshot = app.selected_snapshot();
-    let status = snapshot.map_or(ConnectionState::Unknown, |s| s.connection);
+    let status = snapshot.map_or(ConnectionState::Unknown, |s| app.display_state(s));
     let report = snapshot.map(|s| &s.report);
     let readings = if status == ConnectionState::Online {
         "usage"
@@ -492,10 +610,11 @@ fn hardware_usage(theme: Theme, label: &str, value: Option<u16>) -> Line<'static
 
 fn draw_hardware(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
     use crate::hardware::bytes_label;
-    let content = if area.width >= 100 {
+    let show_devices = area.width >= 100 && area.height >= 5;
+    let content = if show_devices {
         let columns = Layout::horizontal([Constraint::Length(37), Constraint::Min(1)]).split(area);
         let capacity = columns[0].height.saturating_sub(4) as usize;
-        let start = visible_start(app.cursor(), app.visible_count(), capacity);
+        let start = app.host_view_start(capacity);
         let mut hosts = vec![
             Line::from(format!(
                 "  {:<3} {} {:>4} {:>4} {:>4}",
@@ -514,7 +633,7 @@ fn draw_hardware(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) 
             let snapshot = app.snapshot_for(host.alias());
             let hardware = snapshot.map(|s| &s.report.hardware);
             let state = snapshot
-                .map(|s| s.connection)
+                .map(|s| app.display_state(s))
                 .unwrap_or(ConnectionState::Unknown);
             let status = match state {
                 ConnectionState::Online => "OK",
@@ -532,7 +651,7 @@ fn draw_hardware(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) 
                 "{} {:<3} {} {:>4} {:>4} {:>4}",
                 if index == app.cursor() { ">" } else { " " },
                 status,
-                fit_column(&ascii_safe(host.alias()), 11),
+                fit_column(&short_alias(&ascii_safe(host.alias()), 11), 11),
                 percent(hardware.and_then(|h| h.cpu_usage_percent)),
                 percent(hardware.and_then(|h| h.gpus.iter().filter_map(|g| g.usage_percent).max())),
                 percent(hardware.and_then(|h| h.memory_percent())),
@@ -568,13 +687,31 @@ fn draw_hardware(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) 
         let state = snapshot
             .map(|s| s.connection)
             .unwrap_or(ConnectionState::Unknown);
-        lines.push(Line::from(vec![
-            Span::styled(
-                ascii_safe(host.alias()),
-                theme.fg_bold(theme.palette().path),
-            ),
-            Span::styled(format!(" | {}", state.label()), state_style(theme, state)),
-        ]));
+        let empty = ProbeReport::default();
+        let report = snapshot.map(|s| &s.report).unwrap_or(&empty);
+        let hardware = &report.hardware;
+        if !show_devices {
+            let mut summary = Vec::new();
+            for (name, value) in [
+                ("CPU", hardware.cpu_usage_percent),
+                ("  RAM", hardware.memory_percent()),
+                (
+                    "  GPU peak",
+                    hardware.gpus.iter().filter_map(|g| g.usage_percent).max(),
+                ),
+            ] {
+                summary.push(Span::styled(format!("{name} "), theme.style(Tone::Key)));
+                summary.push(Span::styled(
+                    value.map_or_else(|| "--".into(), |v| format!("{v}%")),
+                    theme.bold(if value.is_some() {
+                        Tone::Value
+                    } else {
+                        Tone::Muted
+                    }),
+                ));
+            }
+            lines.push(Line::from(summary));
+        }
         lines.push(kv_line(
             theme,
             "Last good",
@@ -595,9 +732,6 @@ fn draw_hardware(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) 
         if let Some(error) = snapshot.and_then(|s| s.error.as_deref()) {
             lines.push(kv_line(theme, "Error", ascii_safe(error)));
         }
-        let empty = crate::cluster::ProbeReport::default();
-        let report = snapshot.map(|s| &s.report).unwrap_or(&empty);
-        let hardware = &report.hardware;
         let text = |value: Option<&str>| ascii_safe(value.unwrap_or("unknown"));
         lines.push(kv_line(theme, "Machine", text(hardware.model.as_deref())));
         lines.push(kv_line(theme, "System", text(report.system.as_deref())));
@@ -696,95 +830,153 @@ fn draw_hardware(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) 
     } else {
         lines.push(Line::from("No matching device; clear the host filter"));
     }
-    // Wrap before computing the scroll limit so long names/diagnostics remain
-    // reachable even at 40 columns. Preserve styled rows when no wrap is needed.
-    let width = content.width.saturating_sub(2).max(1) as usize;
-    let lines = lines
-        .into_iter()
-        .flat_map(|line| {
-            if line.width() <= width {
-                vec![line]
-            } else {
-                wrap_display(&line.to_string(), width)
-            }
-        })
-        .collect::<Vec<_>>();
-    let limit = lines
+    draw_scrollable(frame, content, app, theme, lines);
+}
+
+fn draw_scrollable(
+    frame: &mut Frame,
+    area: Rect,
+    app: &ClusterApp,
+    theme: Theme,
+    lines: Vec<Line<'static>>,
+) {
+    // Compute scroll bounds in physical rows, including wrapped diagnostics.
+    let width = usize::from(area.width.saturating_sub(2).max(1));
+    let rows = area.height.saturating_sub(2);
+    let title = if app.mode() == ClusterMode::Hardware {
+        app.set_hardware_viewport(rows);
+        "Hardware"
+    } else {
+        app.set_detail_viewport(rows);
+        "Detail"
+    };
+    let (mut block, full_alias) = selected_block(app, theme, title, area.width, Tone::Active);
+    let mut wrapped = Vec::with_capacity(lines.len());
+    // Preserve the full name in the content if the sticky title abbreviated it.
+    let identity = full_alias.map(|alias| kv_line(theme, "Device", alias));
+    for line in identity.into_iter().chain(lines) {
+        if line.width() <= width {
+            wrapped.push(line);
+        } else {
+            wrapped.extend(wrap_display(&line.to_string(), width));
+        }
+    }
+    let limit = wrapped
         .len()
-        .saturating_sub(content.height.saturating_sub(2) as usize)
+        .saturating_sub(usize::from(rows))
         .min(u16::MAX as usize) as u16;
     app.set_detail_limit(limit);
-    app.set_hardware_viewport(content.height.saturating_sub(2));
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((app.detail_offset().min(limit), 0))
-            .block(panel_block(
-                theme,
-                format!(
-                    "Hardware | {}/{} scroll",
-                    cluster_key(app, "cluster_detail", "detail_up"),
-                    cluster_key(app, "cluster_detail", "detail_down")
-                ),
-                Tone::Active,
-            )),
-        content,
-    );
+    let offset = usize::from(app.detail_offset());
+    if limit > 0 {
+        let controls = format!(
+            "{}/{} scroll",
+            cluster_key(app, "cluster_detail", "detail_up"),
+            cluster_key(app, "cluster_detail", "detail_down")
+        );
+        let range = format!(
+            " {}-{}/{} ",
+            offset + 1,
+            offset + usize::from(rows),
+            wrapped.len()
+        );
+        if controls.width() + range.width() + 1 < width {
+            block =
+                block.title_bottom(Line::styled(range, theme.style(Tone::Muted)).right_aligned());
+        }
+        block = block.title_bottom(Line::styled(controls, theme.bold(Tone::Key)));
+    }
+    let visible = wrapped
+        .into_iter()
+        .skip(offset)
+        .take(usize::from(rows))
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(visible).block(block), area);
 }
 
 fn draw_hosts(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
     let width = area.width.saturating_sub(2) as usize;
     // Reserve complete numeric columns before spending the remainder on names.
     // Drop optional columns in narrow splits as well as on phone terminals.
-    let show_usage = width >= 27;
-    let show_probe = width >= 36;
+    let sort = app.sort();
+    let show_load = width >= 76 || (width >= 24 && sort == HostSort::Load);
+    let show_probe =
+        (width >= 36 && !show_load) || width >= 76 || (width >= 24 && sort == HostSort::Probe);
+    let show_usage = width >= 36
+        || (width >= 27 && !show_load && !show_probe)
+        || (width >= 23 && matches!(sort, HostSort::Memory | HostSort::Disk));
     let show_role = width >= 52;
     let show_address = width >= 67;
-    let fixed = 8
-        + usize::from(show_usage) * 10
-        + usize::from(show_probe) * 7
-        + usize::from(show_role) * 12;
-    let alias_width = if show_address {
-        19
+    let fixed =
+        8 + usize::from(show_usage) * 10 + usize::from(show_load) * 7 + usize::from(show_probe) * 7;
+    // Keep textual columns balanced without measuring the full inventory or
+    // shifting all the columns when a longer name enters the viewport.
+    let free = width.saturating_sub(fixed);
+    let (alias_width, role_width, address_width) = if show_address {
+        let name = (free / 3).clamp(13, 19);
+        let rest = free.saturating_sub(name + 2);
+        let role = (rest / 2).min(18);
+        (name, role, rest - role)
+    } else if show_role {
+        let role = (free * 2 / 5).clamp(11, 18);
+        (free - role - 1, role, 0)
     } else {
-        width.saturating_sub(fixed)
+        (free, 0, 0)
     };
-    let columns = |alias: &str, role: &str, probe: &str, mem: &str, disk: &str, address: &str| {
-        let mut text = fit_column(alias, alias_width);
-        if show_role {
-            text.push_str(&format!(" {}", fit_column(role, 11)));
-        }
-        if show_probe {
-            text.push_str(&format!(" {:>6}", truncate_to_width(probe, 6)));
-        }
-        if show_usage {
-            text.push_str(&format!(" {mem:>4} {disk:>4}"));
-        }
-        if show_address {
-            let remaining = width.saturating_sub(fixed + alias_width + 1);
-            text.push_str(&format!(" {}", truncate_to_width(address, remaining)));
-        }
-        text
-    };
+    let columns =
+        |alias: &str, role: &str, load: &str, probe: &str, mem: &str, disk: &str, address: &str| {
+            let mut text = fit_column(&short_alias(alias, alias_width), alias_width);
+            if show_role {
+                text.push_str(&format!(" {}", fit_column(&ascii_safe(role), role_width)));
+            }
+            if show_load {
+                text.push_str(&format!(" {:>6}", truncate_to_width(load, 6)));
+            }
+            if show_probe {
+                text.push_str(&format!(" {:>6}", truncate_to_width(probe, 6)));
+            }
+            if show_usage {
+                text.push_str(&format!(" {mem:>4} {disk:>4}"));
+            }
+            if show_address {
+                text.push_str(&format!(
+                    " {}",
+                    truncate_to_width(&ascii_safe(address), address_width)
+                ));
+            }
+            text
+        };
     let mut lines = vec![Line::from(Span::styled(
         format!(
             "  {:<5} {}",
             "state",
-            columns("alias", "role", "probe", "mem", "disk", "address")
+            columns("alias", "role", "load1m", "probe", "mem", "disk", "address")
         ),
         theme.bold(Tone::Key),
     ))];
     let capacity = area.height.saturating_sub(3) as usize;
-    let start = visible_start(app.cursor(), app.visible_count(), capacity);
+    let start = app.host_view_start(capacity);
 
     for (index, host) in app.visible_hosts().enumerate().skip(start).take(capacity) {
         let snapshot = app.snapshot_for(host.alias());
         let state = snapshot
-            .map(|snapshot| snapshot.connection)
+            .map(|snapshot| app.display_state(snapshot))
             .unwrap_or(ConnectionState::Unknown);
-        let latency = snapshot
-            .and_then(|snapshot| snapshot.latency_ms)
-            .map(|value| format!("{value}ms"))
-            .unwrap_or_else(|| "--".to_string());
+        let latency = if show_probe {
+            match snapshot.and_then(|s| s.latency_ms) {
+                Some(ms) if ms >= 10_000 => format!("{:.1}s", ms as f64 / 1000.0),
+                Some(ms) => format!("{ms}ms"),
+                None => "--".into(),
+            }
+        } else {
+            String::new()
+        };
+        let load = if show_load {
+            snapshot
+                .and_then(|s| s.report.load_1m())
+                .map_or_else(|| "--".into(), |load| format!("{load:.2}"))
+        } else {
+            String::new()
+        };
         let memory = snapshot
             .and_then(|s| s.report.memory_used_percent())
             .map(|value| format!("{value}%"))
@@ -798,11 +990,12 @@ fn draw_hosts(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
         let marker = if selected { "> " } else { "  " };
         let fields = columns(
             &ascii_safe(host.alias()),
-            &ascii_safe(host.role()),
+            host.role(),
+            &load,
             &latency,
             &memory,
             &storage,
-            &ascii_safe(host.address()),
+            host.address(),
         );
         let state_label = format!("{:<5} ", state_short(state));
         let line = if selected {
@@ -819,16 +1012,21 @@ fn draw_hosts(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
 
     if app.visible_count() == 0 {
         let message = if app.hosts().is_empty() {
-            "No hosts configured".into()
+            "No hosts configured"
         } else if app.mode() == ClusterMode::Filter {
-            "No matching hosts".into()
+            "No matching hosts"
+        } else if app.attention_only() && app.filter().is_empty() {
+            "No hosts need attention"
         } else {
-            format!(
-                "No matching hosts; {} clears filter",
-                cluster_key(app, "cluster", "clear_filter")
-            )
+            "No matching hosts"
         };
         lines.push(Line::styled(message, theme.style(Tone::Muted)));
+        if app.mode() != ClusterMode::Filter
+            && let Some(hint) =
+                crate::bindings::hint(app.keymap(), "cluster", "clear_filter", "clear filters")
+        {
+            lines.push(Line::styled(hint, theme.bold(Tone::Key)));
+        }
     }
     let position = if app.visible_count() == 0 {
         0
@@ -845,10 +1043,12 @@ fn draw_hosts(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
             crate::fs_core::escape_display(app.filter())
         ));
     }
-    if let Some(hint) = crate::bindings::hint(app.keymap(), "cluster", "open_topology", "map") {
+    title.push_str(&format!(" | {}", app.sort_label()));
+    if let Some(hint) = crate::bindings::hint(app.keymap(), "cluster", "open_topology", "map")
+        && title.width() + hint.width() + 3 <= width
+    {
         title.push_str(&format!(" | {hint}"));
     }
-    title.push_str(&format!(" | {}", app.sort_label()));
     let paragraph = Paragraph::new(lines).block(panel_block(theme, title, Tone::Active));
     frame.render_widget(paragraph, area);
 }
@@ -870,7 +1070,7 @@ fn draw_dashboard(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme,
         .min(if area.height >= 18 { 7 } else { 6 });
     let event_count = app.events().len().min(8) as u16;
     let event_height = if !active && area.height >= 35 && event_count > 0 {
-        let needed = detail_lines(app, false, theme).len() as u16 + 2;
+        let needed = detail_lines(app, false, theme, Vec::new()).len() as u16 + 2;
         (event_count + 2).min(area.height.saturating_sub(route_height + needed))
     } else {
         0
@@ -1114,7 +1314,6 @@ fn draw_detail_panel(
     active: bool,
     include_logs: bool,
 ) {
-    let mut lines = detail_lines(app, include_logs, theme);
     let trends = if app.mode() == ClusterMode::Detail
         && app
             .selected_host()
@@ -1139,44 +1338,19 @@ fn draw_detail_panel(
     } else {
         vec![]
     };
-    if !trends.is_empty() {
-        // Each resource's current value and trend share one row. Keep tasks/GPU
-        // and system metadata, but do not repeat load/memory/storage elsewhere.
-        lines.retain(|line| {
-            let text = line.to_string();
-            !["CPU load:", "Memory:", "Storage:"]
-                .iter()
-                .any(|label| text.starts_with(label))
-        });
-    }
-    // Put observations before system/log metadata without hiding current health.
-    let insert_at = lines
-        .iter()
-        .position(|line| line.to_string() == "System")
-        .unwrap_or(lines.len());
-    lines.splice(insert_at..insert_at, trends);
-    let max_offset = lines
-        .len()
-        .saturating_sub(area.height.saturating_sub(2) as usize)
-        .min(u16::MAX as usize) as u16;
-    app.set_detail_limit(max_offset);
-    let title = if app.mode() == ClusterMode::Detail {
-        format!(
-            "Detail | {}/{} scroll",
-            cluster_key(app, "cluster_detail", "detail_up"),
-            cluster_key(app, "cluster_detail", "detail_down")
-        )
+    let lines = detail_lines(app, include_logs, theme, trends);
+    if active {
+        draw_scrollable(frame, area, app, theme, lines);
     } else {
-        format!(
+        let title = format!(
             "Detail | {} expand",
             cluster_key(app, "cluster", "open_detail")
-        )
-    };
-    let tone = if active { Tone::Active } else { Tone::Inactive };
-    let paragraph = Paragraph::new(lines)
-        .scroll((app.detail_offset().min(max_offset), 0))
-        .block(panel_block(theme, title, tone));
-    frame.render_widget(paragraph, area);
+        );
+        frame.render_widget(
+            Paragraph::new(lines).block(panel_block(theme, title, Tone::Inactive)),
+            area,
+        );
+    }
 }
 
 /// Load and probe duration can cluster far above zero. Label the visible
@@ -1264,15 +1438,7 @@ fn trend_lines(app: &ClusterApp, width: u16, height: u16, theme: Theme) -> Vec<L
         let current = values[count - 1];
         let retained = || {
             app.selected_snapshot().and_then(|snapshot| match metric {
-                0 => snapshot
-                    .report
-                    .cpu_load
-                    .as_deref()?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite() && *v >= 0.0),
+                0 => snapshot.report.load_1m(),
                 1 => snapshot.report.memory_used_percent().map(f64::from),
                 2 => snapshot
                     .report
@@ -1289,7 +1455,11 @@ fn trend_lines(app: &ClusterApp, width: u16, height: u16, theme: Theme) -> Vec<L
                 format!(
                     "{}{unit}{}",
                     trend_number(v, metric),
-                    if current.is_none() { " old" } else { "" }
+                    if current.is_none() || app.data_expired(host.alias()) {
+                        " old"
+                    } else {
+                        ""
+                    }
                 )
             },
         );
@@ -1331,32 +1501,56 @@ fn trend_lines(app: &ClusterApp, width: u16, height: u16, theme: Theme) -> Vec<L
     lines
 }
 
-fn detail_lines(app: &ClusterApp, include_logs: bool, theme: Theme) -> Vec<Line<'static>> {
+fn detail_lines(
+    app: &ClusterApp,
+    include_logs: bool,
+    theme: Theme,
+    trends: Vec<Line<'static>>,
+) -> Vec<Line<'static>> {
     let palette = theme.palette();
     let Some(host) = app.selected_host() else {
         return vec![Line::from("No host selected")];
     };
     let snapshot = app.selected_snapshot();
-    let mut lines = vec![Line::from(vec![
-        Span::styled(ascii_safe(host.alias()), theme.fg_bold(palette.path)),
-        Span::styled(format!("  {}", host.kind().label()), theme.fg(palette.key)),
-    ])];
+    let expanded = app.mode() == ClusterMode::Detail;
+    let mut lines = Vec::new();
+    if !expanded {
+        lines.push(Line::from(vec![
+            Span::styled(ascii_safe(host.alias()), theme.fg_bold(palette.path)),
+            Span::styled(format!("  {}", host.kind().label()), theme.fg(palette.key)),
+        ]));
+    }
     if let Some(snapshot) = snapshot {
-        push_snapshot_lines(&mut lines, snapshot, theme);
+        let latency = snapshot.latency_ms.map(|value| format!("{value} ms"));
+        if !expanded {
+            lines.push(Line::from(vec![
+                Span::styled("Connection: ", theme.fg(palette.key)),
+                Span::styled(
+                    snapshot.connection.label(),
+                    state_style(theme, snapshot.connection),
+                ),
+                Span::styled(
+                    latency.map_or_else(String::new, |ms| format!(" ({ms})")),
+                    theme.fg(palette.muted),
+                ),
+            ]));
+        } else if let Some(ms) = latency {
+            lines.push(kv_line(theme, "Probe", ms));
+        }
         let data = app
             .data_age(host.alias())
-            .map(|age| format!("{}s ago; age at draw", age.as_secs()))
+            .map(|age| format!("{}s at draw", age.as_secs()))
             .unwrap_or_else(|| "no valid observation yet".into());
-        lines.insert(2.min(lines.len()), kv_line(theme, "Data age", data));
-        if let Some(reason) = app.attention_reason(host.alias()) {
-            lines.insert(
-                3.min(lines.len()),
-                Line::from(Span::styled(
-                    format!("Attention: {reason}"),
-                    theme.fg(palette.warn),
-                )),
-            );
+        lines.push(kv_line(theme, "Data age", data));
+        if let Some(reason) = app.attention_reason(host.alias())
+            && snapshot.error.is_none()
+        {
+            lines.push(Line::styled(
+                format!("Attention: {reason}"),
+                theme.fg(palette.warn),
+            ));
         }
+        push_snapshot_lines(&mut lines, snapshot, theme, trends);
         if let Some(hint) = action_hint(snapshot) {
             lines.push(Line::from(Span::styled(
                 format!("Hint: {hint}"),
@@ -1411,38 +1605,41 @@ fn detail_lines(app: &ClusterApp, include_logs: bool, theme: Theme) -> Vec<Line<
     lines
 }
 
-fn push_snapshot_lines(lines: &mut Vec<Line<'static>>, snapshot: &HostSnapshot, theme: Theme) {
+fn push_snapshot_lines(
+    lines: &mut Vec<Line<'static>>,
+    snapshot: &HostSnapshot,
+    theme: Theme,
+    trends: Vec<Line<'static>>,
+) {
     let palette = theme.palette();
-    let latency = snapshot
-        .latency_ms
-        .map(|value| format!("{value} ms"))
-        .unwrap_or_else(|| "-".to_string());
-    lines.push(Line::from(vec![
-        Span::styled("Connection: ", theme.fg(palette.key)),
-        Span::styled(
-            snapshot.connection.label(),
-            state_style(theme, snapshot.connection),
-        ),
-        Span::styled(format!(" ({latency})"), theme.fg(palette.muted)),
-    ]));
     if let Some(error) = &snapshot.error {
         lines.push(Line::from(Span::styled(
             format!("Error: {}", ascii_safe(error)),
             theme.fg(palette.danger),
         )));
         if snapshot.report.is_empty() {
+            lines.extend(trends);
             return;
         }
     }
 
     let report = &snapshot.report;
     lines.push(section_line(theme, "Health"));
-    lines.push(kv_line(
-        theme,
-        "CPU load",
-        ascii_safe(report.cpu_load.as_deref().unwrap_or("unknown")),
-    ));
-    lines.push(memory_line(theme, report));
+    // Each trend already includes the corresponding reading.
+    if trends.is_empty() {
+        lines.push(kv_line(
+            theme,
+            "CPU load",
+            ascii_safe(report.cpu_load.as_deref().unwrap_or("unknown")),
+        ));
+        lines.push(memory_line(theme, report));
+        lines.push(resource_line(
+            theme,
+            "Storage",
+            report.storage.as_deref(),
+            MetricKind::Storage,
+        ));
+    }
     if let Some(index) = report.legacy_darwin_pressure_index() {
         lines.push(kv_line(theme, "Legacy pressure index", format!("{index}%")));
     } else if report.hardware.memory_percent().is_some()
@@ -1451,12 +1648,6 @@ fn push_snapshot_lines(lines: &mut Vec<Line<'static>>, snapshot: &HostSnapshot, 
     {
         lines.push(kv_line(theme, "Native memory summary", ascii_safe(native)));
     }
-    lines.push(resource_line(
-        theme,
-        "Storage",
-        report.storage.as_deref(),
-        MetricKind::Storage,
-    ));
     lines.push(kv_line(
         theme,
         "Tasks",
@@ -1468,6 +1659,7 @@ fn push_snapshot_lines(lines: &mut Vec<Line<'static>>, snapshot: &HostSnapshot, 
         report.gpu.as_deref(),
         MetricKind::Gpu,
     ));
+    lines.extend(trends);
     lines.push(section_line(theme, "System"));
     lines.push(kv_line(
         theme,
@@ -1564,11 +1756,20 @@ fn meter_line(
 
     let mut spans = vec![Span::styled(format!("{label}: "), theme.fg(palette.key))];
     spans.extend(resource_bar(theme, bar_percent, 10));
-    spans.extend([
-        Span::styled(format!(" {percent_text}"), theme.fg(palette.value)),
-        Span::styled("  ", theme.fg(palette.separator)),
-        Span::styled(ascii_safe(raw), theme.fg(palette.muted)),
-    ]);
+    spans.push(Span::styled(
+        format!(" {percent_text}"),
+        theme.fg(palette.value),
+    ));
+    // Suppress a duplicate "52% used", but retain capacities, free-memory
+    // semantics and other information from the source.
+    if !raw
+        .split_whitespace()
+        .flat_map(str::chars)
+        .eq(percent_text.split_whitespace().flat_map(str::chars))
+    {
+        spans.push(Span::styled("  ", theme.fg(palette.separator)));
+        spans.push(Span::styled(ascii_safe(raw), theme.fg(palette.muted)));
+    }
     Line::from(spans)
 }
 
@@ -1596,11 +1797,7 @@ fn percent_from_token(input: &str) -> Option<u16> {
 
 fn parse_percent_number(value: &str) -> Option<u16> {
     let value = value.trim().parse::<f64>().ok()?;
-    Some(clamp_percent(value.round().max(0.0) as u16))
-}
-
-fn clamp_percent(value: u16) -> u16 {
-    value.min(100)
+    (0.0..=100.0).contains(&value).then(|| value.round() as u16)
 }
 
 fn cluster_key(app: &ClusterApp, context: &str, action: &str) -> String {
@@ -1770,8 +1967,16 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
     match context {
         "actions" => {
             add("cancel", "cancel");
-            add("submit", "run");
-            add("down", "next");
+            if let Some(menu) = app.actions() {
+                if menu.can_run() {
+                    add("submit", "run");
+                }
+                if menu.has_multiple_matches() {
+                    add("down", "next");
+                } else if !menu.can_run() {
+                    add("backspace", "erase");
+                }
+            }
         }
         "help" => {
             add("cancel", "close");
@@ -1787,9 +1992,16 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
         }
         "places" => {
             add("cancel", "back");
-            add("submit", "open");
-            add("pin_place", "pin");
-            add("remove_place", "remove");
+            if let Some(place) = app.selected_place() {
+                if place.valid {
+                    add("submit", "open");
+                }
+                if app.places_enabled() {
+                    add("pin_place", if place.pinned { "unpin" } else { "pin" });
+                    add("remove_place", "remove");
+                    add("clear_recent", "clear recent");
+                }
+            }
         }
         _ => {
             if context == "cluster" {
@@ -1835,7 +2047,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &ClusterApp, theme: Theme) {
         let (id, label) = if app.selected_host().is_none() {
             ("clear_filter", "clear filter")
         } else {
-            match app.selected_snapshot().map(|s| s.connection) {
+            match app.selected_snapshot().map(|s| app.display_state(s)) {
                 Some(ConnectionState::Online) => ("open_workbench", "tersh"),
                 Some(
                     ConnectionState::AuthFailed
@@ -1918,7 +2130,7 @@ fn state_short(state: ConnectionState) -> &'static str {
         ConnectionState::Checking => "..",
         ConnectionState::Online => "ok",
         ConnectionState::Stale => "old",
-        ConnectionState::Timeout => "timeo",
+        ConnectionState::Timeout => "t/out",
         ConnectionState::AuthFailed => "auth",
         ConnectionState::Offline => "down",
     }
@@ -1978,6 +2190,36 @@ fn truncate_to_width(value: &str, width: usize) -> String {
     }
     truncated.push_str("...");
     truncated
+}
+
+// Machine names often differ only in the final rack or node number.
+fn short_alias(value: &str, width: usize) -> String {
+    if width < 5 || value.width() <= width {
+        return truncate_to_width(value, width);
+    }
+    let text = Span::raw(value);
+    let suffix = width / 3;
+    let mut end = 0;
+    let mut start = 0;
+    let mut used = 0;
+    let mut remaining = value.width();
+    for grapheme in text.styled_graphemes(Style::default()) {
+        let cells = grapheme.symbol.width();
+        used += cells;
+        if used < width - suffix {
+            end += grapheme.symbol.len();
+        }
+        if remaining > suffix {
+            start += grapheme.symbol.len();
+            remaining = remaining.saturating_sub(cells);
+        }
+    }
+    let ellipsis = if crate::theme::unicode_graphs() {
+        "…"
+    } else {
+        "~"
+    };
+    format!("{}{ellipsis}{}", &value[..end], &value[start..])
 }
 
 fn fit_column(value: &str, width: usize) -> String {

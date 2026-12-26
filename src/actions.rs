@@ -1,14 +1,16 @@
 //! A small, in-process action picker. It dispatches existing commands only.
 use crate::theme::{Theme, Tone, draw_query, panel_block};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, Paragraph},
+    widgets::Clear,
 };
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use std::borrow::Cow;
+use unicode_width::UnicodeWidthStr;
 
 /// Shared task vocabulary for menus and help. Labels/keys remain caller-owned.
 pub fn metadata(id: &str) -> (&'static str, &'static str, &'static str) {
@@ -25,34 +27,30 @@ pub fn metadata(id: &str) -> (&'static str, &'static str, &'static str) {
         ),
         "open_goto" => (
             "Navigation",
-            "Enter a directory path; errors keep your input",
+            "Enter the path to a directory",
             "jump path cd 跳转 路径",
         ),
         "parent" => (
             "Navigation",
-            "Return to the parent and keep your place",
+            "Go up and keep your folder position",
             "back up 返回 上级",
         ),
         "open" => (
             "View",
-            "Open a directory or inspect the selected file",
+            "Open a directory or preview a file",
             "preview inspect 打开 预览",
         ),
         "open_log" => (
             "View",
-            "Read a bounded tail and follow new log output",
+            "Follow new lines at the end of a log",
             "tail follow log 日志 跟随",
         ),
         "toggle_structured" => (
             "View",
-            "Switch raw and structured JSON, CSV or diff",
+            "Toggle JSON, CSV or diff formatting",
             "json csv diff table 格式 表格",
         ),
-        "open_filter" => (
-            "View",
-            "Filter the current list without changing files",
-            "search find 筛选 查找",
-        ),
+        "open_filter" => ("View", "Narrow the current list", "search find 筛选 查找"),
         "open_preview_search" => (
             "View",
             "Find text in the displayed preview",
@@ -64,30 +62,61 @@ pub fn metadata(id: &str) -> (&'static str, &'static str, &'static str) {
             "Show or hide the contextual inspector",
             "panel details 面板 详情",
         ),
-        "copy" | "copy_to" | "paste" => (
+        "toggle_hidden" => ("View", "Show or hide dotfiles", "hidden 隐藏"),
+        "toggle_select" => (
             "Files",
-            "Copy with conflict checks and cancellable progress",
-            "copy paste duplicate 复制 粘贴",
+            "Toggle the mark on this item",
+            "select mark 选择 标记",
         ),
-        "cut" | "move_to" => (
+        "select_all" => ("Files", "Mark all visible items", "mark 全选"),
+        "clear_selection" => ("Files", "Remove all marks", "unmark deselect 取消选择"),
+        "copy" => (
             "Files",
-            "Move items after validating source and destination",
-            "move cut 移动 剪切",
+            "Keep items in the copy buffer",
+            "copy duplicate 复制",
         ),
+        "cut" => ("Files", "Keep items in the cut buffer", "cut 剪切"),
+        "paste" => ("Files", "Paste buffered items here", "paste 粘贴"),
+        "copy_to" => (
+            "Files",
+            "Choose a destination for the copy",
+            "duplicate 复制到 目录",
+        ),
+        "move_to" => (
+            "Files",
+            "Choose a destination for the move",
+            "move 移动 目录",
+        ),
+        "copy_name" => (
+            "Files",
+            "Copy the name as text",
+            "clipboard filename 复制 文件名",
+        ),
+        "copy_relative_path" => (
+            "Files",
+            "Copy the path relative to this folder",
+            "clipboard 复制 相对路径",
+        ),
+        "copy_absolute_path" => (
+            "Files",
+            "Copy the full path as text",
+            "clipboard 复制 绝对路径",
+        ),
+        "edit" => ("View", "Open the file in your editor", "editor 编辑"),
         "rename" => ("Files", "Rename the focused item", "rename 名称 重命名"),
         "open_jobs" => (
             "Tasks",
-            "Inspect recent results and unresolved items",
+            "Review recent results and issues",
             "progress result history jobs 任务 进度 结果",
         ),
         "cancel_job" => (
             "Tasks",
-            "Cancel remaining work; completed items stay completed",
+            "Stop pending work. Finished items stay",
             "stop cancel 停止 取消",
         ),
         "retry_job" => (
             "Tasks",
-            "Revalidate failed and remaining items before retrying",
+            "Recheck unresolved items before retry",
             "retry remaining failed 重试 失败",
         ),
         "export_job" => (
@@ -95,24 +124,30 @@ pub fn metadata(id: &str) -> (&'static str, &'static str, &'static str) {
             "Export this result to a new file",
             "save export receipt 导出 回执",
         ),
+        "toggle_job_filter" => (
+            "Tasks",
+            "Show failures or all task results",
+            "failed 失败 任务",
+        ),
+        "toggle_log_pause" => ("View", "Pause or resume log updates", "tail log 暂停 日志"),
         "open_trash" | "restore" => (
             "Recovery",
-            "Restore managed trash without overwriting existing files",
+            "Restore without overwriting files",
             "restore recover undo 恢复 回收",
         ),
         "trash" => (
             "Recovery",
-            "Confirm before moving items to managed trash",
+            "Confirm to move items to trash",
             "remove trash 回收 删除",
         ),
         "permanent_delete" => (
             "Recovery",
-            "Permanent deletion requires typed confirmation",
+            "Permanent. Type delete to confirm",
             "delete erase permanent 永久 删除",
         ),
         "open_workbench" => (
             "Connect",
-            "Open Tersh at the selected host and directory",
+            "Open Tersh on the selected host",
             "tersh workbench remote 工作台 连接",
         ),
         "open_session" => (
@@ -122,7 +157,7 @@ pub fn metadata(id: &str) -> (&'static str, &'static str, &'static str) {
         ),
         "toggle_attention" => (
             "Hosts",
-            "Show hosts with unknown, stale or warning data",
+            "Find stale, unknown or warning states",
             "warning attention issue 异常 待处理",
         ),
         "open_events" => (
@@ -132,44 +167,50 @@ pub fn metadata(id: &str) -> (&'static str, &'static str, &'static str) {
         ),
         "open_topology" => (
             "Hosts",
-            "Switch between the host list and the SSH route map",
+            "Switch between the list and SSH map",
             "network map topology route jump proxy 网络 拓扑 跳板",
         ),
         "show_overview" => (
             "Hosts",
-            "Show the host table and compact route map",
+            "Show the host list and route map",
             "overview list hosts 概览 列表",
         ),
         "show_topology_trends" => (
             "Hosts",
-            "Show device routes with observation trends",
+            "Show device routes and usage trends",
             "split topology history charts 分栏 拓扑 趋势",
         ),
         "show_topology_meters" => (
             "Hosts",
-            "Use the full width for the selected device’s usage meters",
+            "Show full-width usage meters",
             "full width meters graph 全宽 用量 仪表",
         ),
         "toggle_topology_trends" => (
             "Hosts",
-            "Switch between full-width usage meters and the split view with trends",
+            "Toggle trends beside usage meters",
             "history usage meters charts layout 用量 趋势 布局",
         ),
         "topology_parent" => (
             "Hosts",
-            "Select the configured parent on this SSH route",
+            "Select the parent on this SSH route",
             "jump upstream 上级 跳板",
         ),
         "topology_child" => (
             "Hosts",
-            "Select the first visible child on this SSH route",
+            "Select the first visible child device",
             "downstream 下级",
         ),
         "open_hardware" => (
             "Hosts",
-            "Inspect CPU, GPU and memory inventory and current usage",
-            "hardware cpu gpu ram memory device 硬件 设备 内存 显卡",
+            "Inspect CPU, GPU and memory usage",
+            "hardware cpu gpu ram memory inventory device 硬件 设备 内存 显卡",
         ),
+        "open_detail" => (
+            "Hosts",
+            "Inspect the host and its trends",
+            "details charts 详情 趋势",
+        ),
+        "clear_filter" => ("Hosts", "Return to the full list", "reset clear 取消筛选"),
         "toggle_pause" => (
             "Hosts",
             "Pause or resume automatic refresh",
@@ -180,10 +221,10 @@ pub fn metadata(id: &str) -> (&'static str, &'static str, &'static str) {
         }
         "open_help" => (
             "Help",
-            "Show the effective shortcuts for this context",
+            "Show shortcuts for this view",
             "help keys 帮助 按键",
         ),
-        _ => ("Actions", "Use the displayed shortcut or press Enter", ""),
+        _ => ("Actions", "", ""),
     }
 }
 
@@ -247,11 +288,66 @@ impl<C> Action<C> {
 #[derive(Debug, Clone)]
 pub struct ActionMenu<C> {
     actions: Vec<Action<C>>,
+    index: Vec<SearchText>,
+    // Ranked action indices. Navigation, drawing and dispatch share this order.
+    results: Vec<(u8, usize)>,
     query: String,
     cursor: usize,
     cancel_label: String,
     submit_label: String,
+    up_label: String,
     down_label: String,
+    backspace_label: String,
+}
+
+#[derive(Debug, Clone)]
+struct SearchText {
+    label: String,
+    keywords: String,
+    description: String,
+}
+
+impl SearchText {
+    fn new<C>(action: &Action<C>) -> Self {
+        Self {
+            label: action.label.to_lowercase(),
+            keywords: action.keywords.to_lowercase(),
+            description: action.description.to_lowercase(),
+        }
+    }
+
+    fn rank(&self, key: &str, query: &str, folded: &str, words: &[&str]) -> Option<u8> {
+        // Shortcuts are case-sensitive: `d` and `D` can have different consequences.
+        // Keep word searches literal so unrelated letters cannot suggest a deletion.
+        if key == query && key != "unbound" {
+            Some(0)
+        } else if self.label == folded {
+            Some(1)
+        } else if self.label.starts_with(folded) {
+            Some(2)
+        } else if self.label.contains(folded)
+            || (key != "unbound" && key.eq_ignore_ascii_case(query))
+        {
+            Some(3)
+        } else {
+            // Every word must match. Prefer visible names to aliases, and
+            // explicit task words to incidental mentions in a description.
+            let mut rank = 4;
+            for word in words {
+                if words.len() > 1 && self.label.contains(word) {
+                    continue;
+                }
+                if self.keywords.contains(word) {
+                    rank = rank.max(5);
+                } else if self.description.contains(word) {
+                    rank = 6;
+                } else {
+                    return None;
+                }
+            }
+            Some(rank)
+        }
+    }
 }
 
 pub enum MenuResult<C> {
@@ -274,29 +370,84 @@ impl<C: Clone> ActionMenu<C> {
             _ => 7,
         });
         Self {
+            results: (0..actions.len()).map(|i| (0, i)).collect(),
             actions,
+            index: Vec::new(),
             query: String::new(),
             cursor: 0,
             cancel_label: "Esc".into(),
             submit_label: "Enter".into(),
-            down_label: "Down/Tab".into(),
+            up_label: "Up".into(),
+            down_label: "Down".into(),
+            backspace_label: "Backspace".into(),
         }
     }
 
     pub fn with_bindings(mut self, map: &crate::keymap::Keymap) -> Self {
-        self.cancel_label =
-            crate::bindings::label(map, "actions", "cancel").unwrap_or_else(|| "unbound".into());
-        self.submit_label =
-            crate::bindings::label(map, "actions", "submit").unwrap_or_else(|| "unbound".into());
-        self.down_label =
-            crate::bindings::label(map, "actions", "down").unwrap_or_else(|| "unbound".into());
+        let label = |action| crate::bindings::label(map, "actions", action).unwrap_or_default();
+        self.cancel_label = label("cancel");
+        self.submit_label = label("submit");
+        self.up_label = label("up");
+        self.down_label = label("down");
+        self.backspace_label = label("backspace");
         self
+    }
+
+    fn update_results(&mut self) {
+        self.cursor = 0;
+        self.results.clear();
+        let query = self.query.trim();
+        if query.is_empty() {
+            self.results.extend((0..self.actions.len()).map(|i| (0, i)));
+            return;
+        }
+        // Only build the index when the user actually searches.
+        if self.index.is_empty() {
+            self.index = self.actions.iter().map(SearchText::new).collect();
+        }
+        let folded = query.to_lowercase();
+        let words: Vec<_> = folded.split_whitespace().collect();
+        for (i, text) in self.index.iter().enumerate() {
+            if let Some(rank) = text.rank(&self.actions[i].key, query, &folded, &words) {
+                self.results.push((rank, i));
+            }
+        }
+        // Original menu position breaks ties, including across repeated edits.
+        self.results.sort_unstable();
+    }
+
+    pub(crate) fn selected(&self) -> Option<&Action<C>> {
+        self.results
+            .get(self.cursor)
+            .map(|&(_, i)| &self.actions[i])
+    }
+
+    pub fn has_matches(&self) -> bool {
+        !self.results.is_empty()
+    }
+
+    pub fn has_multiple_matches(&self) -> bool {
+        self.results.len() > 1
+    }
+
+    pub fn can_run(&self) -> bool {
+        self.selected().is_some_and(|a| a.disabled_reason.is_none())
+    }
+
+    /// Invalidate commands whose original target disappeared while the menu
+    /// was open. Keep the query, cursor and keyboard focus until dismissal.
+    pub(crate) fn disable_where(&mut self, matches: impl Fn(&C) -> bool, reason: &'static str) {
+        for action in &mut self.actions {
+            if matches(&action.command) {
+                action.disabled_reason = Some(reason);
+            }
+        }
     }
 
     pub fn input_char(&mut self, ch: char) {
         if !ch.is_control() && self.query.chars().count() < 64 {
             self.query.push(ch);
-            self.cursor = 0;
+            self.update_results();
         }
     }
 
@@ -304,7 +455,7 @@ impl<C: Clone> ActionMenu<C> {
         match action {
             "cancel" => return MenuResult::Cancel,
             "submit" => {
-                if let Some(action) = self.matches().get(self.cursor)
+                if let Some(action) = self.selected()
                     && action.disabled_reason.is_none()
                 {
                     return MenuResult::Run(action.command.clone());
@@ -314,48 +465,30 @@ impl<C: Clone> ActionMenu<C> {
                 self.cursor = self
                     .cursor
                     .saturating_add(1)
-                    .min(self.matches().len().saturating_sub(1))
+                    .min(self.results.len().saturating_sub(1))
             }
             "up" => self.cursor = self.cursor.saturating_sub(1),
             "first" => self.cursor = 0,
-            "last" => self.cursor = self.matches().len().saturating_sub(1),
-            "backspace" => {
-                self.query.pop();
-                self.cursor = 0;
-            }
+            "last" => self.cursor = self.results.len().saturating_sub(1),
+            "backspace" if self.query.pop().is_some() => self.update_results(),
             _ => {}
         }
         MenuResult::Pending
     }
 
     pub fn matches(&self) -> Vec<&Action<C>> {
-        if self.query.is_empty() {
-            return self.actions.iter().collect();
-        }
-        let query = self.query.to_lowercase();
-        let mut matches = Vec::new();
-        for action in &self.actions {
-            let label = action.label.to_lowercase();
-            let rank = if action.key == self.query || label == query {
-                0
-            } else if label.starts_with(&query) {
-                1
-            } else if label.contains(&query) || action.key.eq_ignore_ascii_case(&query) {
-                2
-            } else if action.keywords.to_lowercase().contains(&query)
-                || action.description.to_lowercase().contains(&query)
-            {
-                3
-            } else {
-                continue;
-            };
-            matches.push((rank, action));
-        }
-        matches.sort_by_key(|(rank, _)| *rank);
-        matches.into_iter().map(|(_, action)| action).collect()
+        self.results
+            .iter()
+            .map(|&(_, i)| &self.actions[i])
+            .collect()
     }
 
+    /// Default controls for standalone use. Both workbenches route the
+    /// configured keymap through `handle_action` and `input_char` instead.
     pub fn handle_key(&mut self, key: KeyEvent) -> MenuResult<C> {
+        if key.kind == KeyEventKind::Release {
+            return MenuResult::Pending;
+        }
         let action = match key.code {
             KeyCode::Esc => "cancel",
             KeyCode::Char('g' | 'G') if key.modifiers.contains(KeyModifiers::CONTROL) => "cancel",
@@ -377,90 +510,105 @@ impl<C: Clone> ActionMenu<C> {
 }
 
 pub fn draw<C: Clone>(frame: &mut Frame, area: Rect, menu: &ActionMenu<C>, theme: Theme) {
-    let width = if area.width < 48 {
+    draw_menu(frame, area, menu, theme, None, true);
+}
+
+pub(crate) fn draw_in_page<C: Clone>(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &ActionMenu<C>,
+    theme: Theme,
+    target: Option<&str>,
+) {
+    draw_menu(frame, area, menu, theme, target, false);
+}
+
+fn draw_menu<C: Clone>(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &ActionMenu<C>,
+    theme: Theme,
+    target: Option<&str>,
+    standalone: bool,
+) {
+    let width = if standalone {
+        area.width.min(84)
+    } else {
         area.width
-    } else {
-        area.width.saturating_sub(4).min(84)
     };
-    let height = if area.height < 12 {
-        area.height
+    let max_height = if standalone {
+        area.height.min(24)
     } else {
-        area.height.saturating_sub(2).min(24)
+        area.height
+    };
+    // Keep the search field anchored while the results shrink.
+    let height = if standalone {
+        max_height.min(menu.results.len().clamp(1, 19) as u16 + 5)
+    } else {
+        max_height
     };
     let rect = Rect::new(
         area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
+        area.y + (area.height - max_height) / 2,
         width,
         height,
     );
-    let actions = menu.matches();
-    let position = if actions.is_empty() {
-        0
-    } else {
-        menu.cursor + 1
-    };
-    let mut block = panel_block(
-        theme,
-        format!("Actions {position}/{}", actions.len()),
-        Tone::Active,
-    );
+    let selected = menu.selected();
+    let position = selected.map_or(0, |_| menu.cursor + 1);
+    let mut title = format!("Actions {position}/{}", menu.results.len());
     let close = format!(" {} close ", menu.cancel_label);
-    if width as usize >= 20 + close.width() {
+    let space = usize::from(width.saturating_sub(2));
+    let show_close = standalone && title.width() + close.width() < space;
+    let scope = target.filter(|name| title.width() + 4 + name.width() <= space);
+    // Inline categories save a row per group. Smaller screens keep the label
+    // column for commands and show just the current group in the title.
+    let group_width = if space >= 56 { 12 } else { 0 };
+    if group_width == 0
+        && scope.is_none()
+        && let Some(action) = selected
+        && action.group != "Actions"
+        && title.width() + 3 + action.group.width() + close.width() < space
+    {
+        title.push_str(" | ");
+        title.push_str(action.group);
+    }
+    let mut block = panel_block(theme, title, Tone::Active);
+    if let Some(scope) = scope {
+        block = block.title_top(
+            Line::from(Span::styled(format!(" {scope} "), theme.bold(Tone::Path))).right_aligned(),
+        );
+    } else if show_close {
         block = block
             .title_top(Line::from(Span::styled(close, theme.style(Tone::Key))).right_aligned());
     }
-    let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
-    frame.render_widget(block, rect);
+    let inner = if rect.height >= 4 {
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        inner
+    } else {
+        rect
+    };
     if inner.is_empty() {
         return;
     }
 
     let row = |y| Rect::new(inner.x, y, inner.width, 1);
-    draw_query(frame, row(inner.y), theme, "Find: ", &menu.query);
-    let selected = actions.get(menu.cursor);
-    let show_hint = inner.height >= 5;
-    let show_description = inner.height >= 4 && selected.is_some();
-    let list_y = inner.y + 1;
+    let show_query = inner.height >= 2;
+    if show_query {
+        draw_query(frame, row(inner.y), theme, "Find: ", &menu.query);
+    }
+    let show_hint = standalone && inner.height >= 4;
+    let show_description = inner.height >= 3;
+    let list_y = inner.y + u16::from(show_query);
     let capacity =
-        usize::from(inner.height - 1 - u16::from(show_hint) - u16::from(show_description));
-    let mut rows = Vec::new();
-    let mut focused_row = 0;
-    let mut previous = "";
-    let query = menu.query.to_ascii_lowercase();
-    // Keep an action visible even when the terminal has room for a single result.
-    for (index, action) in actions.iter().enumerate() {
-        if capacity >= 3 && query.is_empty() && action.group != previous {
-            rows.push(Line::from(Span::styled(
-                action.group,
-                theme.bold(Tone::Title),
-            )));
-            previous = action.group;
-        }
-        let focused = index == menu.cursor;
-        if focused {
-            focused_row = rows.len();
-        }
-        rows.push(action_row(
-            action,
-            focused,
-            &query,
-            usize::from(inner.width),
-            theme,
-        ));
-    }
-    if actions.is_empty() {
-        rows.push(Line::from("No matches"));
-    }
-    let start = focused_row.saturating_add(1).saturating_sub(capacity);
-    frame.render_widget(
-        Paragraph::new(
-            rows.into_iter()
-                .skip(start)
-                .take(capacity)
-                .collect::<Vec<_>>(),
-        ),
-        Rect::new(inner.x, list_y, inner.width, capacity as u16),
+        inner.height - u16::from(show_query) - u16::from(show_hint) - u16::from(show_description);
+    draw_results(
+        frame,
+        Rect::new(inner.x, list_y, inner.width, capacity),
+        menu,
+        group_width,
+        theme,
     );
     if let Some(action) = selected.filter(|_| show_description) {
         let (description, tone) = match action.disabled_reason {
@@ -469,32 +617,108 @@ pub fn draw<C: Clone>(frame: &mut Frame, area: Rect, menu: &ActionMenu<C>, theme
             None => (action.description, Tone::Muted),
         };
         frame.render_widget(
-            Line::from(Span::styled(
-                clip(description, inner.width as usize),
-                theme.style(tone),
-            )),
-            row(inner.bottom() - 1 - u16::from(show_hint)),
+            Span::styled(clip(description, inner.width as usize), theme.style(tone)),
+            row(if standalone {
+                inner.bottom() - 1 - u16::from(show_hint)
+            } else {
+                list_y + menu.results.len().min(usize::from(capacity)) as u16
+            }),
         );
     }
     if show_hint {
-        let hint = format!("{} select | {} run", menu.down_label, menu.submit_label);
-        frame.render_widget(
-            Line::from(Span::styled(
-                clip(&hint, inner.width as usize),
-                theme.style(Tone::Key),
-            )),
-            row(inner.bottom() - 1),
+        draw_hints(frame, row(inner.bottom() - 1), menu, show_close, theme);
+    }
+}
+
+fn draw_hints<C: Clone>(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &ActionMenu<C>,
+    close_in_title: bool,
+    theme: Theme,
+) {
+    let mut hints = Line::default();
+    let mut add = |key: &str, label: &'static str| {
+        let gap = if hints.spans.is_empty() { "" } else { " | " };
+        if !key.is_empty()
+            && hints.width() + gap.len() + key.width() + label.len() <= area.width as usize
+        {
+            hints.push_span(Span::styled(gap, theme.style(Tone::Separator)));
+            hints.push_span(Span::styled(key.to_owned(), theme.bold(Tone::Key)));
+            hints.push_span(Span::styled(label, theme.style(Tone::Text)));
+        }
+    };
+    if menu.can_run() {
+        add(&menu.submit_label, " run");
+    }
+    if !close_in_title {
+        add(&menu.cancel_label, " close");
+    }
+    if menu.has_multiple_matches() {
+        let arrows = [menu.up_label.as_str(), menu.down_label.as_str()]
+            .into_iter()
+            .filter(|key| !key.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        add(&arrows, " select");
+    }
+    if !menu.query.is_empty() {
+        add(&menu.backspace_label, " edit");
+    }
+    frame.render_widget(hints, area);
+}
+
+fn draw_results<C: Clone>(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &ActionMenu<C>,
+    group_width: u16,
+    theme: Theme,
+) {
+    if !menu.has_matches() {
+        frame.render_widget(Span::styled("No matches", theme.style(Tone::Muted)), area);
+        return;
+    }
+    let capacity = usize::from(area.height);
+    let margin = (capacity.saturating_sub(1) / 2).min(2);
+    let start = (menu.cursor + 1 + margin)
+        .saturating_sub(capacity)
+        .min(menu.results.len().saturating_sub(capacity));
+    let query = menu.query.to_ascii_lowercase();
+    let mut previous = "";
+    for (offset, &(_, i)) in menu.results.iter().skip(start).take(capacity).enumerate() {
+        let action = &menu.actions[i];
+        let mut line = Rect::new(area.x, area.y + offset as u16, area.width, 1);
+        if group_width > 0 {
+            if action.group != previous {
+                frame.render_widget(
+                    Span::styled(action.group, theme.bold(Tone::Title)),
+                    Rect::new(line.x, line.y, group_width - 1, 1),
+                );
+                previous = action.group;
+            }
+            line.x += group_width;
+            line.width -= group_width;
+        }
+        draw_action(
+            frame,
+            line,
+            action,
+            start + offset == menu.cursor,
+            &query,
+            theme,
         );
     }
 }
 
-fn action_row<C>(
+fn draw_action<C>(
+    frame: &mut Frame,
+    area: Rect,
     action: &Action<C>,
     focused: bool,
     query: &str,
-    width: usize,
     theme: Theme,
-) -> Line<'static> {
+) {
     let style = if focused {
         theme.selected()
     } else if action.disabled_reason.is_some() {
@@ -512,61 +736,74 @@ fn action_row<C>(
         ""
     };
     let lead = if focused { "> " } else { "  " };
-    let key = if width >= 20 {
-        clip(&action.key, (width / 3).min(16))
-    } else {
-        String::new()
-    };
-    let label_space = width
-        .saturating_sub(lead.len() + marker.len() + key.width() + usize::from(!key.is_empty()));
+    // Never display an incomplete key chord as an executable shortcut.
+    let width = usize::from(area.width);
+    let key_width = action.key.width();
+    let show_key = action.key != "unbound" && key_width > 0 && key_width + 13 <= width;
+    let reserved = if show_key { key_width + 1 } else { 0 };
+    let label_space = width.saturating_sub(lead.len() + marker.len() + reserved);
     let label = clip(action.label, label_space);
-    let mut spans = vec![Span::raw(lead), Span::raw(marker)];
-    if !query.is_empty()
-        && query.is_ascii()
-        && let Some(at) = label.to_ascii_lowercase().find(query)
-    {
-        spans.push(Span::raw(label[..at].to_owned()));
-        spans.push(Span::styled(
-            label[at..at + query.len()].to_owned(),
-            ratatui::style::Modifier::UNDERLINED,
-        ));
-        spans.push(Span::raw(label[at + query.len()..].to_owned()));
+    let mut spans = Vec::with_capacity(3);
+    spans.push(Span::raw(lead));
+    spans.push(Span::raw(marker));
+    if query.is_empty() {
+        spans.push(Span::raw(label.as_ref()));
     } else {
-        spans.push(Span::raw(label.clone()));
+        // ASCII case folding preserves byte offsets, including around CJK text.
+        let folded = label.to_ascii_lowercase();
+        let mut ranges: Vec<_> = query
+            .split_whitespace()
+            .filter_map(|word| folded.find(word).map(|start| (start, start + word.len())))
+            .collect();
+        ranges.sort_unstable();
+        let mut pos = 0;
+        for (start, end) in ranges {
+            if start > pos {
+                spans.push(Span::raw(&label[pos..start]));
+            }
+            if end > pos {
+                spans.push(Span::styled(
+                    &label[start.max(pos)..end],
+                    Modifier::UNDERLINED,
+                ));
+                pos = end;
+            }
+        }
+        spans.push(Span::raw(&label[pos..]));
     }
-    if !key.is_empty() {
-        spans.push(Span::raw(
-            " ".repeat(label_space.saturating_sub(label.width()) + 1),
-        ));
-        spans.push(Span::styled(
-            key,
-            if focused {
-                style
-            } else {
-                theme.bold(Tone::Key)
-            },
-        ));
+    frame.render_widget(Line::from(spans).style(style), area);
+    if show_key {
+        let key_style = if focused {
+            style
+        } else {
+            theme.bold(Tone::Key)
+        };
+        let key_width = key_width as u16;
+        frame.render_widget(
+            Span::styled(action.key.as_str(), key_style),
+            Rect::new(area.right() - key_width, area.y, key_width, 1),
+        );
     }
-    Line::from(spans).style(style)
 }
 
-fn clip(text: &str, width: usize) -> String {
+fn clip(text: &str, width: usize) -> Cow<'_, str> {
     if text.width() <= width {
         return text.into();
     }
     if width < 3 {
-        return ".".repeat(width);
+        return ".".repeat(width).into();
     }
     let mut used = 0;
     let mut result = String::new();
-    for ch in text.chars() {
-        let n = ch.width().unwrap_or(0);
+    let span = Span::raw(text);
+    for grapheme in span.styled_graphemes(Style::default()) {
+        let n = grapheme.symbol.width();
         if used + n > width - 3 {
             break;
         }
-        result.push(ch);
+        result.push_str(grapheme.symbol);
         used += n;
     }
     result.push_str("...");
-    result
+    result.into()
 }

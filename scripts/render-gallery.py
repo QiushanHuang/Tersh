@@ -30,6 +30,10 @@ FONT_PATHS = ["/System/Library/Fonts/Menlo.ttc",
 font_path = next((p for p in FONT_PATHS if Path(p).exists()), "DejaVuSansMono.ttf")
 font = ImageFont.truetype(font_path, 16)
 bold = ImageFont.truetype(font_path, 16, index=1 if font_path.endswith(".ttc") else 0)
+# Menlo lacks the braille block used by Ghostty meters and topology links.
+# Mirror terminal fallback for those glyphs without a new font dependency.
+symbols_path = Path("/System/Library/Fonts/Apple Symbols.ttf")
+symbols = ImageFont.truetype(str(symbols_path), 14) if symbols_path.exists() else None
 for path in Path(sys.argv[1]).glob("*.json"):
     data = json.loads(path.read_text())
     if "cells" not in data:
@@ -45,5 +49,17 @@ for path in Path(sys.argv[1]).glob("*.json"):
         if cell["reverse"]:
             fg, bg = bg, fg
         draw.rectangle((x, y, x + 10, y + 21), fill=bg)
-        draw.text((x, y), cell["text"], font=bold if cell["bold"] else font, fill=fg)
+        glyph = cell["text"]
+        if not glyph.strip():
+            continue
+        if 0x2500 <= ord(glyph[0]) <= 0x257F:
+            # Menlo Bold has no box drawing glyphs. Match the terminal's
+            # regular line geometry instead of drawing replacement squares.
+            draw.text((x, y), glyph, font=font, fill=fg)
+        elif symbols and 0x2800 <= ord(glyph[0]) <= 0x28FF:
+            draw.text((x, y + 4), glyph, font=symbols, fill=fg)
+        else:
+            draw.text((x, y), glyph, font=bold if cell["bold"] else font, fill=fg)
+        if cell.get("underline"):
+            draw.line((x, y + 19, x + 9, y + 19), fill=fg)
     image.save(path.with_suffix(".png"))

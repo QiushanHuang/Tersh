@@ -6,6 +6,7 @@ struct State<Q, R> {
     pending: Option<(u64, Q)>,
     result: Option<(u64, R)>,
     stopped: bool,
+    wake: crate::wakeup::Wake,
 }
 
 pub(crate) struct LatestReader<Q, R> {
@@ -30,6 +31,7 @@ impl<Q: Send + 'static, R: Send + 'static> LatestReader<Q, R> {
                 pending: None,
                 result: None,
                 stopped: false,
+                wake: Default::default(),
             }),
             Condvar::new(),
         ));
@@ -57,10 +59,26 @@ impl<Q: Send + 'static, R: Send + 'static> LatestReader<Q, R> {
                     if state.stopped {
                         return;
                     }
+                    if state.pending.is_some() {
+                        // Superseded work can own a large directory. Drop it on
+                        // this reader, outside the lock and off the UI thread.
+                        drop(state);
+                        continue;
+                    }
                     state.result = Some((request.0, result));
+                    let wake = state.wake.clone();
+                    drop(state);
+                    wake.notify();
                 }
             })?;
         Ok(Self { shared })
+    }
+    pub(crate) fn set_wake(&self, wake: crate::wakeup::Wake) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.wake = wake;
+        if state.result.is_some() {
+            state.wake.notify();
+        }
     }
     pub(crate) fn submit(&self, generation: u64, request: Q) {
         let (lock, ready) = &*self.shared;

@@ -714,18 +714,23 @@ dependencies = [
 
 [[package]]
 name = "tersh"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "base64",
  "clap",
  "crossterm",
  "libc",
+ "memchr",
+ "mio",
  "ratatui",
+ "rustix 1.1.4",
  "semver",
  "serde",
  "serde_json",
+ "signal-hook-mio",
  "tempfile",
+ "unicode-segmentation",
  "unicode-width 0.2.0",
 ]
 

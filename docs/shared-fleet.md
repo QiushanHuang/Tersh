@@ -50,9 +50,9 @@ offline bundles private.
 
 ```sh
 mkdir -p release-assets
-gh release download v1.4.0 -R QiushanHuang/Tersh -D release-assets
+gh release download v1.5.0 -R QiushanHuang/Tersh -D release-assets
 python3 scripts/sync-fleet.py --inventory ~/.config/tersh/servers.json \
-  --version 1.4.0 --release-dir release-assets
+  --version 1.5.0 --release-dir release-assets
 ```
 
 The first run reports a plan. Add `--apply` to install, or add `--host ALIAS`
@@ -81,7 +81,7 @@ Build a private bundle on the controller using verified release assets:
 
 ```sh
 python3 scripts/sync-fleet.py --inventory ~/.config/tersh/servers.json \
-  --version 1.4.0 --release-dir release-assets --platform macos-arm64 \
+  --version 1.5.0 --release-dir release-assets --platform macos-arm64 \
   --observer-only Studio --offline-dir ./studio-private
 ```
 

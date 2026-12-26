@@ -59,6 +59,10 @@ pub(crate) struct StartupCheck {
 
 impl StartupCheck {
     pub(crate) fn start() -> Self {
+        Self::start_with_wake(Default::default())
+    }
+
+    pub(crate) fn start_with_wake(wake: crate::wakeup::Wake) -> Self {
         let enabled = io::stdin().is_terminal()
             && !std::env::var("TERSH_UPDATE_CHECK")
                 .is_ok_and(|s| matches!(s.to_ascii_lowercase().as_str(), "off" | "0" | "false"));
@@ -66,6 +70,7 @@ impl StartupCheck {
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let _ = tx.send(update::check().ok().filter(Release::is_newer));
+                wake.notify();
             });
             rx
         });
@@ -73,6 +78,10 @@ impl StartupCheck {
             pending,
             available: None,
         }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub(crate) fn poll(&mut self) -> bool {

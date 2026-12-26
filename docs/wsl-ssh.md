@@ -1,6 +1,6 @@
 # WSL SSH lifecycle installation patch
 
-The patch is included in development version **1.3.0-dev.2**. It prevents a known
+Tersh includes this patch from **v1.3.0** onward. It prevents a known
 failure mode of SSH → Windows → WSL → netcat routes: disconnected sessions can
 leave WSL relay processes alive until repeated probes exhaust WSL resources.
 It does not promise that every network or WSL startup failure is recoverable.

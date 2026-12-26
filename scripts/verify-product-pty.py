@@ -38,7 +38,7 @@ Screen = screen_class()
 
 
 class Session:
-    def __init__(self, runner, *args, width=120, height=30):
+    def __init__(self, runner, *args, width=120, height=30, profile="ssh", path=None, places=True):
         self.runner = runner
         self.screen = Screen(width, height)
         self.master, self.slave = pty.openpty()
@@ -52,8 +52,20 @@ class Session:
         env.update({"TERM": "xterm-256color", "TERSH_CLIPBOARD": "off", "TERSH_UPDATE_CHECK": "off",
                     "XDG_CONFIG_HOME": str(runner.root / "empty-config"),
                     "XDG_STATE_HOME": str(runner.root / "state")})
+        if path is not None:
+            env["PATH"] = str(path)
+        if not places:
+            env["TERSH_PLACES"] = "off"
+        preset = ["--ui-profile", "ssh"]
+        if profile == "ghostty-env":
+            env.pop("SSH_CONNECTION", None)
+            env.pop("SSH_TTY", None)
+            env.update(TERM_PROGRAM="ghostty", TERM="xterm-ghostty", COLORTERM="truecolor")
+            preset = []
+        elif profile == "ssh-mono":
+            env["NO_COLOR"] = "1"
         self.process = subprocess.Popen(
-            [runner.binary, "--ui-profile", "ssh", *map(str, args)],
+            [runner.binary, *preset, *map(str, args)],
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
             env=env, start_new_session=True,
         )
@@ -153,6 +165,174 @@ class Runner:
     def state(self):
         path = self.root / "state/tersh/places.json"
         return json.loads(path.read_text()) if path.exists() else []
+
+    def workbench(self):
+        directory = self.root / "files-case"
+        directory.mkdir()
+        (directory / "archive").mkdir()
+        (directory / "alpha.txt").write_text("alpha")
+        (directory / "beta.csv").write_text("title\nneedle\n")
+        with Session(self, directory, width=40, height=12) as s:
+            s.expect("phone list", "archive/", "beta.csv", "q quit")
+            s.send(b"/beta\r\r")
+            s.expect("filter and open without an intervening wait", "Preview | raw", "needle")
+            s.send(b"/needle\r")
+            s.expect("search in place", "1/1", "search: needle", "needle")
+            s.send("q")
+            s.expect("back to committed file filter", "filter: beta", "beta.csv")
+            s.send(b"\x07")
+            s.expect("clear while retaining focus", ">   beta.csv", "alpha.txt")
+            s.send("ocopy path")
+            s.expect("task words and focus", "Copy relative path", "Copy absolute path", "beta.csv")
+            s.capture("file_actions")
+            s.send(b"\x07n")
+            s.expect("open rename", "Rename focused item", "beta.csv")
+            s.send(b"\x1b[D" * 4 + b"\x15sample\r")
+            s.expect("rename only the stem", ">   sample.csv", absent=("Rename focused item",))
+            assert (directory / "sample.csv").read_text() == "title\nneedle\n"
+            s.resize(108, 22)
+            s.expect("growing a hidden pane starts the right preview", "Preview", "needle")
+            s.resize(40, 10)
+            s.expect("phone layout after resize", ">   sample.csv", absent=("Preview",))
+            s.send("Ddel")
+            s.expect("phone confirmation", "DANGER", "typed: del", "sample.csv")
+            s.capture("phone_confirmation")
+            s.send(b"\x07")
+            s.expect("cancel delete", "sample.csv", absent=("DANGER",))
+            assert (directory / "sample.csv").exists()
+            s.quit()
+        self.checks["workbench"] = {"quick_filter_open": True, "search": True, "edit_in_place": True,
+                                    "preserve_focus": True, "resize_preview": True, "cancel_delete": True}
+
+    def buffered_input(self):
+        directory = self.root / "batch-keys"
+        destination = self.root / "empty-batch-target"
+        directory.mkdir()
+        destination.mkdir()
+        for i in range(180):
+            (directory / f"entry-{i:03}.txt").write_text(f"content {i:03}\n")
+        with Session(self, directory, width=106, height=24, places=False) as session:
+            session.expect("ready for queued keys", ">   entry-000.txt")
+            # Exercise both sides of the frame boundary. No extra input should
+            # be required to consume the rest of a single write to the PTY.
+            for size in [31, 32, 33, 65, 129]:
+                session.send("j" * size)
+                session.expect("ordered movement burst", f">   entry-{size:03}.txt")
+                session.send("gg")
+                session.expect("back to top", ">   entry-000.txt")
+            session.send(":" + "z"*220 + "finished")
+            session.expect("all path characters remain editable", "zzfinished")
+            session.send(b"\x07")
+            session.expect("cancel long path", "Files", absent=("Go to directory",))
+            session.send("a")
+            session.expect("all marked", "sel 180")
+            for _ in range(3):
+                session.send("c")
+                session.expect("batch destination", "Copy selected/focused")
+                session.send(str(destination) + "\r\x07")
+                session.expect("queued cancel prevents a writer", "Check cancelled", "q quit",
+                               absent=("Checking destination", "Copy selected/focused"))
+                assert not any(destination.iterdir())
+            session.send("yyp")
+            session.expect("bulk conflicts", "CONFLICT", "conflicts: 180", "type replace")
+            session.send(b"\x07")
+            session.expect("bulk cancel", "q quit", "buf COPY 180", absent=("CONFLICT",))
+            session.quit()
+        assert len(list(directory.iterdir())) == 180 and not any(destination.iterdir())
+        self.checks["buffered_input"] = {"batch_boundaries": [31, 32, 33, 65, 129],
+                                         "bulk_precheck_cancels": 3, "safe_conflicts": 180}
+
+    def log_events(self):
+        source = self.root / "notification-test.log"
+        source.write_text("initial\n")
+        with Session(self, source, width=100, height=24) as session:
+            session.expect("source loaded", "initial", "Preview | raw")
+            session.send("L")
+            session.expect("log opened", "Log | following", "initial")
+            for n in range(3):
+                # Allow an unchanged check before writing so these exercise
+                # one-shot notifications (or the ordinary timed fallback).
+                session.read(.5)
+                with source.open("a") as out:
+                    out.write(f"after-idle-{n}\n")
+                session.expect("append after quiet period", f"after-idle-{n}")
+            session.read(.5)
+            session.resize(40, 12)
+            session.expect("resize during quiet follow", "Log | following", "after-idle-2")
+            session.send(" ")
+            session.expect("paused on a watched file", "Log | paused")
+            source.rename(self.root / "original.log")
+            source.write_text("reopened marker\n")
+            session.read(.4)
+            assert "reopened marker" not in session.screen.text
+            session.send(" ")
+            session.expect("resume after rotation", "Log | following", "reopened marker")
+            session.read(.5)
+            source.write_text("small\n")
+            session.expect("truncate an idle log", "small", "truncated")
+            session.read(.5)
+            source.rename(self.root / "old.log")
+            session.expect("missing watched file", "Read error")
+            source.write_text("fresh sentinel\n")
+            session.expect("new file after error", "fresh sentinel", absent=("Read error",))
+            session.send(b"qq")
+            session.expect("back to list", "Files", "q quit")
+            session.quit()
+        self.checks["log_events"] = {"repeated_appends": 3, "idle_resize": True,
+                                      "pause_rotate_resume": True, "shorten_and_recover": True}
+
+    def host_profiles(self):
+        # Only the synthetic command is on the child PATH. The shell uses
+        # built-in printf, so even a typo cannot fall through to a real ssh.
+        folder = self.root / "fixture-bin"
+        folder.mkdir()
+        fake = folder / "ssh"
+        fake.write_text("""#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in
+        north.invalid) cpu=15 ;;
+        south.invalid) cpu=44 ;;
+        west.invalid) cpu=71 ;;
+    esac
+done
+[ -n "$cpu" ] || exit 1
+printf 'system=Demo Linux\\ncpu_usage=%s\\nmemory=54%% used\\nstorage=47%% used\\nhardware_model=Demo station\\ncpu_cores=8\\ncpu_threads=16\\n' "$cpu"
+""")
+        fake.chmod(0o700)
+        inventory = self.root / "stations.json"
+        inventory.write_text(json.dumps({"observer_only": True, "servers": [
+            {"alias": name, "campus_ip": name + ".invalid", "role": "Station"}
+            for name in ["north", "south", "west"]
+        ]}))
+        for preset in ("ghostty-env", "ssh-mono"):
+            with Session(self, "--c", "--cluster-config", inventory, width=126, height=28,
+                         profile=preset, path=folder) as s:
+                s.expect("three synthetic stations", "OK 3", "north", "south", "west", "CHK 0/3")
+                if preset == "ghostty-env":
+                    assert "╭" in s.screen.text
+                else:
+                    assert "╭" not in s.screen.text and "+" in s.screen.text
+                s.send("PjH")
+                s.expect("hardware for selected station", "Hardware", "south", "44%", "PAUSED")
+                s.resize(40, 16)
+                s.expect("station identity after resize", "Hardware", "south", "44%", "PAUSED")
+                s.send(b"\x1b[6~")
+                s.expect("station identity after page down", "Hardware", "south", "44%")
+                s.capture(preset + "_hardware")
+                s.send("q")
+                s.expect("return to station list", "Hosts", "south", absent=("Hardware |",))
+                s.send("/west")
+                s.expect("station filter", "west", absent=("south",))
+                s.send(b"\x07")
+                s.expect("restore station after filter", "north", "south", "west")
+                s.send("H")
+                s.expect("original selection is active", "Hardware", "south", "44%")
+                s.send("q")
+                s.expect("station list restored", "Hosts", "south", absent=("Hardware |",))
+                s.quit()
+        self.checks["host_profiles"] = {"profiles": ["ghostty-env", "ssh-mono"],
+                                        "probe_fixture": "local printf only", "remote_hosts_contacted": False,
+                                        "focus_after_filter_cancel": True, "resize": True}
 
     def places(self):
         base = self.root / "places-case"
@@ -374,11 +554,12 @@ def main():
                "binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
                "platform": os.uname().sysname, "architecture": os.uname().machine,
                "python_version": sys.version.split()[0],
-               "limits": f"{os.uname().sysname} native subprocess PTY using SSH ASCII profile and fresh fixture state; these scenarios do not exercise SSH transport, other operating systems or mobile/native-terminal rendering. Decoder is a bounded QA screen reconstruction, not a full terminal emulator."}
+               "limits": f"{os.uname().sysname} native subprocess PTY using fresh fixtures, SSH ASCII, no color and simulated Ghostty environment variables; these scenarios do not exercise SSH transport, other operating systems or mobile/native-terminal rendering. Decoder is a bounded QA screen reconstruction, not a full terminal emulator."}
     with tempfile.TemporaryDirectory(prefix="tersh-product-pty-") as directory:
         runner = Runner(args.binary, Path(directory).resolve())
         try:
-            for scenario in (runner.places, runner.structured, runner.log, runner.jobs, runner.cluster):
+            for scenario in (runner.places, runner.structured, runner.log, runner.jobs, runner.cluster, runner.workbench, runner.host_profiles,
+                             runner.buffered_input, runner.log_events):
                 scenario()
             receipt["status"] = "passed"
         except Exception as error:

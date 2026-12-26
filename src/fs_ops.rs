@@ -19,29 +19,136 @@ pub fn copy_path_cancellable(
     replace: bool,
     observer: &mut dyn FnMut(&Path, u64) -> Result<()>,
 ) -> Result<()> {
-    observer(source, 0)?;
-    if path_exists_no_follow(target)? {
-        if replace {
-            return replace_path(source, target, observer);
+    // Public callers approve only the item present when they request the copy.
+    let expected_source = capture_path_identity(source)?;
+    let approved_target = if replace {
+        match fs::symlink_metadata(target) {
+            Ok(metadata) => Some(FileIdentity::from_metadata(&metadata)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", target.display()));
+            }
         }
-        bail!("target already exists: {}", target.display());
+    } else {
+        None
+    };
+    // Only the standalone API may create missing parent directories. Job
+    // destinations and recursive parents were explicitly checked already.
+    // Recreating a vanished parent there would bypass the user's choice.
+    if approved_target.is_none() && (expected_source.is_file || expected_source.is_symlink) {
+        observer(source, 0)?;
+        ensure_path_identity(source, &expected_source)?;
+        create_parent_dir(target)?;
     }
-    copy_path_no_replace(source, target, observer)
+    copy_checked(
+        source,
+        target,
+        &expected_source,
+        approved_target.as_ref(),
+        observer,
+    )
 }
 
 pub fn copy_path(source: &Path, target: &Path, replace: bool) -> Result<()> {
     copy_path_cancellable(source, target, replace, &mut |_, _| Ok(()))
 }
 
+/// The caller supplies the observed source and the exact object, if any,
+/// whose replacement the user approved. A new conflict cannot inherit consent.
+pub(crate) fn copy_checked(
+    source: &Path,
+    target: &Path,
+    expected_source: &FileIdentity,
+    approved_target: Option<&FileIdentity>,
+    observer: &mut dyn FnMut(&Path, u64) -> Result<()>,
+) -> Result<()> {
+    observer(source, 0)?;
+    if let Some(approved) = approved_target {
+        ensure_path_identity(target, approved)?;
+        if approved.is_dir {
+            bail!("refusing to replace directory: {}", target.display());
+        }
+        #[cfg(unix)]
+        let same_file = expected_source.same_path_object(approved);
+        #[cfg(not(unix))]
+        let same_file = source == target;
+        if same_file {
+            bail!(
+                "source and destination are the same file: {}",
+                target.display()
+            );
+        }
+        return replace_path(source, target, expected_source, approved, observer);
+    }
+    if path_exists_no_follow(target)? {
+        bail!("target already exists: {}", target.display());
+    }
+    copy_path_no_replace(source, target, Some(expected_source), observer)?;
+    Ok(())
+}
+
+// Keep only names relative to their parent and the identity of each created
+// object, for the lifetime of one top-level copy. A directory is not proof
+// of ownership of arbitrary entries that later appear below it.
+type CopiedChild = (std::ffi::OsString, CopyOutput);
+struct CopyOutput {
+    identity: FileIdentity,
+    children: Vec<CopiedChild>,
+}
+
+impl CopyOutput {
+    fn new(identity: FileIdentity) -> Self {
+        Self {
+            identity,
+            children: Vec::new(),
+        }
+    }
+
+    // A directory can acquire an extra entry before its final metadata is
+    // captured. Match both the entry count and the identities before using
+    // this tree to replace an existing file. This pass is still cancellable.
+    fn verify_staging(&self, path: &Path, cancel: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        ensure_path_identity(path, &self.identity)?;
+        if !self.identity.is_dir {
+            return Ok(());
+        }
+        let mut count = 0;
+        for entry in fs::read_dir(path)? {
+            entry?;
+            count += 1;
+            if count > self.children.len() {
+                break;
+            }
+            if count % 128 == 0 {
+                cancel()?;
+            }
+        }
+        if count != self.children.len() {
+            bail!("staging directory changed during copy: {}", path.display());
+        }
+        for (name, child) in &self.children {
+            cancel()?;
+            child.verify_staging(&path.join(name), cancel)?;
+        }
+        ensure_path_identity(path, &self.identity)
+    }
+}
+
+// Return the identity of the output we actually created. Reopening a staging
+// path to establish ownership could silently adopt a concurrent replacement.
 fn copy_path_no_replace(
     source: &Path,
     target: &Path,
+    expected: Option<&FileIdentity>,
     observer: &mut dyn FnMut(&Path, u64) -> Result<()>,
-) -> Result<()> {
+) -> Result<CopyOutput> {
     observer(source, 0)?;
     let metadata = fs::symlink_metadata(source)
         .with_context(|| format!("failed to inspect {}", source.display()))?;
     let identity = FileIdentity::from_metadata(&metadata);
+    if expected.is_some_and(|expected| &identity != expected) {
+        bail!("source changed during operation: {}", source.display());
+    }
     if metadata.is_dir() {
         reject_copy_into_self(source, target)?;
     }
@@ -50,13 +157,17 @@ fn copy_path_no_replace(
         let link_target = fs::read_link(source)
             .with_context(|| format!("failed to read symlink {}", source.display()))?;
         ensure_path_identity(source, &identity)?;
-        create_parent_dir(target)?;
         let is_dir = symlink_target_is_dir_for_creation(source, &link_target)?;
-        create_symlink(&link_target, target, is_dir)
+        create_symlink(&link_target, target, is_dir)?;
+        let created = capture_path_identity(target)?;
+        if !created.is_symlink || fs::read_link(target)? != link_target {
+            bail!("output changed during copy: {}", target.display());
+        }
+        Ok(CopyOutput::new(created))
     } else if metadata.is_dir() {
         copy_dir_recursive(source, target, &metadata, &identity, observer)
     } else if metadata.is_file() {
-        copy_regular_file(source, target, &metadata, &identity, observer)
+        copy_regular_file(source, target, &metadata, &identity, observer).map(CopyOutput::new)
     } else {
         bail!("unsupported file type: {}", source.display());
     }
@@ -65,37 +176,49 @@ fn copy_path_no_replace(
 fn replace_path(
     source: &Path,
     target: &Path,
+    expected_source: &FileIdentity,
+    approved_target: &FileIdentity,
     observer: &mut dyn FnMut(&Path, u64) -> Result<()>,
 ) -> Result<()> {
-    let target_metadata = fs::symlink_metadata(target)?;
-    let target_identity = FileIdentity::from_metadata(&target_metadata);
-    if target_metadata.is_dir() && !target_metadata.file_type().is_symlink() {
-        bail!("refusing to replace directory: {}", target.display());
-    }
     let temp = temp_sibling_path(target)?;
     // Failed copies already clean only their own output. A second unconditional
     // cleanup here could remove an unrelated replacement at the staging path.
-    copy_path_no_replace(source, &temp, observer)?;
-    let temp_identity = capture_path_identity(&temp)?;
-    let staged = (|| {
+    let staging = copy_path_no_replace(source, &temp, Some(expected_source), observer)?;
+    let staged: Result<PathBuf> = (|| {
         observer(source, 0)?;
-        ensure_path_identity(&temp, &temp_identity)?;
-        ensure_path_identity(target, &target_identity)
+        let backup = temp_sibling_path(target)?;
+        staging.verify_staging(&temp, &mut || observer(source, 0))?;
+        ensure_path_identity(source, expected_source)?;
+        ensure_path_identity(target, approved_target)?;
+        Ok(backup)
     })();
-    if let Err(err) = staged {
-        remove_copy_output_if_identity_matches(&temp, &temp_identity);
-        return Err(err);
-    }
-    // Commit is one non-cancellable section. Keep the old target until the new
-    // complete copy is installed, with a no-clobber rollback if installation fails.
-    let backup = temp_sibling_path(target)?;
-    if let Err(err) = rename_no_replace(target, &backup) {
-        remove_copy_output_if_identity_matches(&temp, &temp_identity);
+    let backup = staged.inspect_err(|_| {
+        remove_copy_output_if_identity_matches(&temp, &staging);
+    })?;
+    install_replacement(target, approved_target, &temp, &staging, &backup)
+}
+
+// Commit is one non-cancellable section. Keep the old target until the new
+// complete copy is installed, with a no-clobber rollback if installation fails.
+fn install_replacement(
+    target: &Path,
+    approved_target: &FileIdentity,
+    temp: &Path,
+    staging: &CopyOutput,
+    backup: &Path,
+) -> Result<()> {
+    if let Err(err) = rename_no_replace(target, backup) {
+        remove_copy_output_if_identity_matches(temp, staging);
         return Err(err).context("failed to preserve replacement target");
     }
-    if let Err(err) = rename_no_replace(&temp, target) {
-        let rollback = rename_no_replace(&backup, target);
-        remove_copy_output_if_identity_matches(&temp, &temp_identity);
+    // Verify what the rename actually preserved. A swap in the narrow window
+    // after the last stat must be rolled back, not installed over or removed.
+    let install = ensure_path_identity(backup, approved_target)
+        .and_then(|()| ensure_path_identity(temp, &staging.identity))
+        .and_then(|()| rename_no_replace(temp, target).map_err(Into::into));
+    if let Err(err) = install {
+        let rollback = rename_no_replace(backup, target);
+        remove_copy_output_if_identity_matches(temp, staging);
         return match rollback {
             Ok(()) => Err(err).context("failed to install replacement; original restored"),
             Err(rollback) => Err(anyhow!(
@@ -104,12 +227,15 @@ fn replace_path(
             )),
         };
     }
-    remove_existing(&backup).with_context(|| {
-        format!(
-            "replacement installed; failed to remove old backup {}",
-            backup.display()
-        )
-    })?;
+    ensure_path_identity(target, &staging.identity)
+        .and_then(|()| ensure_path_identity(backup, approved_target))
+        .and_then(|()| fs::remove_file(backup).map_err(Into::into))
+        .with_context(|| {
+            format!(
+                "replacement installed; failed to remove old backup {}",
+                backup.display()
+            )
+        })?;
     Ok(())
 }
 
@@ -200,9 +326,9 @@ fn copy_regular_file(
     metadata: &fs::Metadata,
     identity: &FileIdentity,
     observer: &mut dyn FnMut(&Path, u64) -> Result<()>,
-) -> Result<()> {
-    create_parent_dir(target)?;
-    ensure_path_identity(source, identity)?;
+) -> Result<FileIdentity> {
+    // The caller has just checked the no-follow metadata. Validate the
+    // opened descriptor itself before creating any output.
     let mut input = open_regular_source(source)
         .with_context(|| format!("failed to open {}", source.display()))?;
     let opened_metadata = input
@@ -221,9 +347,11 @@ fn copy_regular_file(
     let mut output = output_options
         .open(target)
         .with_context(|| format!("failed to create {}", target.display()))?;
-    let target_identity = FileIdentity::from_metadata(&output.metadata()?);
     let copied = (|| {
-        let mut buffer = [0_u8; 128 * 1024];
+        // Small files do not need a zeroed 128 KiB buffer each. Some
+        // pseudo-files report zero length but still yield data, so always
+        // read until EOF and keep the same maximum cancellation interval.
+        let mut buffer = vec![0_u8; metadata.len().clamp(4 * 1024, 128 * 1024) as usize];
         loop {
             observer(source, 0)?;
             let count = input.read(&mut buffer)?;
@@ -234,15 +362,20 @@ fn copy_regular_file(
             observer(source, count as u64)?;
         }
         ensure_path_identity(source, identity)?;
-        Ok(())
+        output.set_permissions(metadata.permissions()).ok();
+        let completed = FileIdentity::from_metadata(&output.metadata()?);
+        ensure_path_identity(target, &completed)?;
+        Ok(completed)
     })();
-    if let Err(err) = copied {
-        drop(output);
-        remove_copy_output_if_identity_matches(target, &target_identity);
-        return Err(err);
+    if copied.is_err()
+        && let Ok(partial) = output.metadata()
+    {
+        // Pin the descriptor until cleanup finishes. The name may no longer
+        // refer to our file, even if another file has the same size.
+        let created = CopyOutput::new(FileIdentity::from_metadata(&partial));
+        remove_copy_output_if_identity_matches(target, &created);
     }
-    fs::set_permissions(target, metadata.permissions()).ok();
-    Ok(())
+    copied
 }
 
 fn copy_dir_recursive(
@@ -251,29 +384,37 @@ fn copy_dir_recursive(
     metadata: &fs::Metadata,
     identity: &FileIdentity,
     observer: &mut dyn FnMut(&Path, u64) -> Result<()>,
-) -> Result<()> {
-    create_parent_dir(target)?;
+) -> Result<CopyOutput> {
     fs::create_dir(target)
         .with_context(|| format!("failed to create directory {}", target.display()))?;
-    let target_identity = capture_path_identity(target)?;
+    let mut output = CopyOutput::new(capture_path_identity(target)?);
+    if !output.identity.is_dir {
+        bail!("output changed during copy: {}", target.display());
+    }
     let result = (|| {
         ensure_path_identity(source, identity)?;
         for entry in fs::read_dir(source)? {
             let entry = entry?;
             let child_source = entry.path();
-            let child_target = target.join(entry.file_name());
+            let name = entry.file_name();
+            let child_target = target.join(&name);
             observer(source, 0)?;
             ensure_same_object(source, identity)?;
-            copy_path_no_replace(&child_source, &child_target, observer)?;
+            ensure_same_object(target, &output.identity)?;
+            let child = copy_path_no_replace(&child_source, &child_target, None, observer)?;
+            output.children.push((name, child));
         }
+        ensure_path_identity(source, identity)?;
+        let completed = capture_path_identity(target)?;
+        if !output.identity.same_path_object(&completed) {
+            bail!("output changed during copy: {}", target.display());
+        }
+        fs::set_permissions(target, metadata.permissions()).ok();
+        output.identity = completed;
         Ok(())
     })();
-    if result.is_err() {
-        remove_copy_output_if_identity_matches(target, &target_identity);
-    } else {
-        fs::set_permissions(target, metadata.permissions()).ok();
-    }
-    result
+    result.inspect_err(|_| remove_copy_output_if_identity_matches(target, &output))?;
+    Ok(output)
 }
 
 fn create_parent_dir(target: &Path) -> Result<()> {
@@ -323,7 +464,7 @@ pub(crate) struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 
@@ -338,6 +479,26 @@ impl FileIdentity {
             #[cfg(unix)]
             ino: metadata.ino(),
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn from_mark(item: crate::listing::MarkMetadata) -> Option<Self> {
+        use crate::fs_core::FileKind;
+        let (dev, ino) = item.identity?;
+        Some(Self {
+            is_dir: item.kind == FileKind::Directory,
+            is_file: item.kind == FileKind::File,
+            is_symlink: item.kind == FileKind::Symlink,
+            len: item.size,
+            modified: item.modified,
+            dev,
+            ino,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn from_mark(_item: crate::listing::MarkMetadata) -> Option<Self> {
+        None
     }
 
     fn same_path_object(&self, other: &Self) -> bool {
@@ -388,7 +549,7 @@ pub fn permanent_delete_cancellable(
     ensure_path_identity(path, &guarded.identity)?;
     #[cfg(unix)]
     {
-        delete_unix_cancellable(path, &guarded.identity, observer, false)
+        delete_unix_cancellable(path, &guarded.identity, observer, None)
     }
     #[cfg(not(unix))]
     {
@@ -428,7 +589,7 @@ fn delete_unix_cancellable(
     path: &Path,
     identity: &FileIdentity,
     observer: &mut dyn FnMut(&Path, u64) -> Result<()>,
-    make_writable: bool,
+    cleanup: Option<&[CopiedChild]>,
 ) -> Result<()> {
     use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
     let parent = path
@@ -452,7 +613,7 @@ fn delete_unix_cancellable(
         path,
         Some(identity),
         observer,
-        make_writable,
+        cleanup,
     )
 }
 
@@ -463,16 +624,13 @@ fn delete_at(
     display: &Path,
     expected: Option<&FileIdentity>,
     observer: &mut dyn FnMut(&Path, u64) -> Result<()>,
-    make_writable: bool,
+    cleanup: Option<&[CopiedChild]>,
 ) -> Result<()> {
-    use std::os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::ffi::OsStrExt,
-    };
+    use std::os::fd::{AsRawFd, FromRawFd};
     observer(display, 0)?;
     let before = stat_at(parent, name)?;
     #[cfg(test)]
-    if make_writable {
+    if cleanup.is_some() {
         cleanup_race_hook(display);
     }
     if let Some(expected) = expected
@@ -493,71 +651,40 @@ fn delete_at(
         }
         let directory = unsafe { File::from_raw_fd(raw) };
         let opened = FileIdentity::from_metadata(&directory.metadata()?);
-        if opened.dev != before.st_dev as u64 || opened.ino != before.st_ino {
+        if opened.dev != before.st_dev as u64
+            || opened.ino != before.st_ino
+            || expected.is_some_and(|identity| !identity.same_path_object(&opened))
+        {
             bail!("directory changed while opening: {}", display.display());
         }
-        // Cleanup may need to remove children of a copied read-only directory.
-        // Apply permissions only through the verified descriptor: chmod(path)
-        // can follow a symlink swapped in after the identity inspection.
-        if make_writable
-            && unsafe { libc::fchmod(directory.as_raw_fd(), (before.st_mode & 0o7777) | 0o700) }
-                != 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        let duplicate = unsafe { libc::dup(directory.as_raw_fd()) };
-        if duplicate < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let stream = unsafe { libc::fdopendir(duplicate) };
-        if stream.is_null() {
-            let error = io::Error::last_os_error();
-            unsafe {
-                libc::close(duplicate);
+        if let Some(children) = cleanup {
+            // Never enumerate the current contents for rollback. Foreign
+            // children stay in place and prevent the final empty-dir unlink.
+            let mode = before.st_mode & 0o7777;
+            let restore = mode & 0o700 != 0o700;
+            if restore && unsafe { libc::fchmod(directory.as_raw_fd(), mode | 0o700) } != 0 {
+                return Err(io::Error::last_os_error().into());
             }
-            return Err(error.into());
-        }
-        struct DirectoryStream(*mut libc::DIR);
-        impl Drop for DirectoryStream {
-            fn drop(&mut self) {
-                unsafe {
-                    libc::closedir(self.0);
-                }
+            for (child_name, child) in children.iter().rev() {
+                let Ok(name) = cstring_path(Path::new(child_name)) else {
+                    continue;
+                };
+                // An unrelated replacement must not prevent cleanup of
+                // other independently verified entries.
+                let _ = delete_at(
+                    directory.as_raw_fd(),
+                    &name,
+                    &display.join(child_name),
+                    Some(&child.identity),
+                    observer,
+                    Some(&child.children),
+                );
             }
-        }
-        let stream = DirectoryStream(stream);
-        loop {
-            // A readdir error is treated as an error; it must not look like EOF.
-            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-            unsafe {
-                *libc::__error() = 0;
+            if restore && unsafe { libc::fchmod(directory.as_raw_fd(), mode) } != 0 {
+                return Err(io::Error::last_os_error().into());
             }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            unsafe {
-                *libc::__errno_location() = 0;
-            }
-            let entry = unsafe { libc::readdir(stream.0) };
-            if entry.is_null() {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error().unwrap_or_default() != 0 {
-                    return Err(error.into());
-                }
-                break;
-            }
-            let child = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_owned();
-            if child.to_bytes() == b"." || child.to_bytes() == b".." {
-                continue;
-            }
-            observer(display, 0)?;
-            let child_display = display.join(std::ffi::OsStr::from_bytes(child.to_bytes()));
-            delete_at(
-                directory.as_raw_fd(),
-                &child,
-                &child_display,
-                None,
-                observer,
-                make_writable,
-            )?;
+        } else {
+            delete_all_children(&directory, display, observer)?;
         }
         observer(display, 0)?;
         ensure_stat_at(parent, name, &before)?;
@@ -565,10 +692,79 @@ fn delete_at(
             return Err(io::Error::last_os_error().into());
         }
     } else {
+        if cleanup.is_some()
+            && let Some(identity) = expected
+        {
+            ensure_path_identity(display, identity)?;
+        }
         ensure_stat_at(parent, name, &before)?;
         if unsafe { libc::unlinkat(parent, name.as_ptr(), 0) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn delete_all_children(
+    directory: &File,
+    display: &Path,
+    observer: &mut dyn FnMut(&Path, u64) -> Result<()>,
+) -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let duplicate = unsafe { libc::dup(directory.as_raw_fd()) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let stream = unsafe { libc::fdopendir(duplicate) };
+    if stream.is_null() {
+        let error = io::Error::last_os_error();
+        unsafe {
+            libc::close(duplicate);
+        }
+        return Err(error.into());
+    }
+    struct DirectoryStream(*mut libc::DIR);
+    impl Drop for DirectoryStream {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let stream = DirectoryStream(stream);
+    loop {
+        // A readdir error is treated as an error; it must not look like EOF.
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        unsafe {
+            *libc::__error() = 0;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error().unwrap_or_default() != 0 {
+                return Err(error.into());
+            }
+            break;
+        }
+        let child = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_owned();
+        if child.to_bytes() == b"." || child.to_bytes() == b".." {
+            continue;
+        }
+        observer(display, 0)?;
+        let child_display = display.join(std::ffi::OsStr::from_bytes(child.to_bytes()));
+        delete_at(
+            directory.as_raw_fd(),
+            &child,
+            &child_display,
+            None,
+            observer,
+            None,
+        )?;
     }
     Ok(())
 }
@@ -662,41 +858,24 @@ fn symlink_target_is_dir_for_creation(source: &Path, link_target: &Path) -> Resu
     }
 }
 
-// Non-Unix platforms lack the descriptor-relative cleanup primitive below.
-// Keep their conservative symlink-aware fallback without changing permissions.
-#[cfg(not(unix))]
-fn remove_copy_output(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        for child in fs::read_dir(path)? {
-            remove_copy_output(&child?.path())?;
-        }
-        fs::remove_dir(path)?;
-    } else {
-        fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
-fn remove_existing(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        fs::remove_dir_all(path)?;
-    } else {
-        fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
-fn remove_copy_output_if_identity_matches(path: &Path, expected: &FileIdentity) {
-    // Only staging trees created by this copy may be made writable. Carry the
-    // original root identity into descriptor-relative traversal, and pin every
-    // descendant before touching its permissions or reading its children.
+fn remove_copy_output_if_identity_matches(path: &Path, created: &CopyOutput) {
     #[cfg(unix)]
-    let _ = delete_unix_cancellable(path, expected, &mut |_, _| Ok(()), true);
+    let _ = delete_unix_cancellable(
+        path,
+        &created.identity,
+        &mut |_, _| Ok(()),
+        Some(&created.children),
+    );
     #[cfg(not(unix))]
-    if ensure_same_object(path, expected).is_ok() {
-        let _ = remove_copy_output(path);
+    if ensure_same_object(path, &created.identity).is_ok() {
+        if created.identity.is_dir {
+            for (name, child) in created.children.iter().rev() {
+                remove_copy_output_if_identity_matches(&path.join(name), child);
+            }
+            let _ = fs::remove_dir(path);
+        } else if ensure_path_identity(path, &created.identity).is_ok() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -875,7 +1054,13 @@ mod cleanup_tests {
         fs::write(&sentinel, "external precious bytes").unwrap();
         fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
         fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o400)).unwrap();
-        let identity = capture_path_identity(&staging).unwrap();
+        let mut created = CopyOutput::new(capture_path_identity(&staging).unwrap());
+        let mut owned_child = CopyOutput::new(capture_path_identity(&child).unwrap());
+        owned_child.children.push((
+            "copied".into(),
+            CopyOutput::new(capture_path_identity(&child.join("copied")).unwrap()),
+        ));
+        created.children.push(("child".into(), owned_child));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let attack_child = child.clone();
@@ -898,7 +1083,7 @@ mod cleanup_tests {
                 }
             }));
         });
-        remove_copy_output_if_identity_matches(&staging, &identity);
+        remove_copy_output_if_identity_matches(&staging, &created);
         CLEANUP_RACE_HOOK.with(|hook| *hook.borrow_mut() = None);
         attacker.join().unwrap();
         let contents = fs::read_to_string(&sentinel);
@@ -908,5 +1093,101 @@ mod cleanup_tests {
         assert_eq!(contents.ok().as_deref(), Some("external precious bytes"));
         assert_eq!(directory_mode, 0o500);
         assert_eq!(file_mode.unwrap(), 0o400);
+    }
+}
+
+#[cfg(test)]
+mod checked_copy_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn observed_identity_matches_file_directory_and_link_without_following() {
+        use crate::{fs_core::FileEntry, listing::MarkMetadata};
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        let link = root.path().join("link");
+        fs::write(&file, "payload").unwrap();
+        symlink(&file, &link).unwrap();
+        for path in [file.as_path(), root.path(), link.as_path()] {
+            let entry = FileEntry::from_path(path.into()).unwrap();
+            let observed = fs::symlink_metadata(path).unwrap();
+            let mark = MarkMetadata::new(&entry, Some((observed.dev(), observed.ino())));
+            assert_eq!(
+                FileIdentity::from_mark(mark),
+                Some(capture_path_identity(path).unwrap())
+            );
+            assert!(FileIdentity::from_mark(MarkMetadata::new(&entry, None)).is_none());
+        }
+    }
+
+    #[test]
+    fn checked_copy_never_recreates_a_vanished_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let parent = root.path().join("approved");
+        let target = parent.join("file");
+        fs::write(&source, b"contents").unwrap();
+        fs::create_dir(&parent).unwrap();
+        let selected = capture_path_identity(&source).unwrap();
+        let mut vanished = false;
+        let result = copy_checked(&source, &target, &selected, None, &mut |_, _| {
+            if !vanished {
+                fs::rename(&parent, root.path().join("moved"))?;
+                vanished = true;
+            }
+            Ok(())
+        });
+        assert!(vanished && result.is_err() && !parent.exists());
+        // The standalone API still creates explicitly requested parent paths.
+        copy_path(&source, &target, false).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"contents");
+    }
+
+    #[test]
+    fn checked_copy_only_authorizes_the_approved_file() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        let saved = root.path().join("saved");
+        fs::write(&source, "data").unwrap();
+        fs::write(&target, "old").unwrap();
+        let selected = capture_path_identity(&source).unwrap();
+        let approved = capture_path_identity(&target).unwrap();
+        fs::rename(&target, &saved).unwrap();
+        let mut observe = |_: &Path, _: u64| Ok(());
+        assert!(copy_checked(&source, &target, &selected, Some(&approved), &mut observe).is_err());
+        assert!(!target.exists());
+        fs::write(&target, "unexpected").unwrap();
+        for approval in [None, Some(&approved)] {
+            assert!(copy_checked(&source, &target, &selected, approval, &mut observe).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"unexpected");
+        }
+        let current = capture_path_identity(&target).unwrap();
+        copy_checked(&source, &target, &selected, Some(&current), &mut observe).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"data");
+        assert_eq!(fs::read(saved).unwrap(), b"old");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn an_unexpected_target_at_the_commit_boundary_is_restored() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        let temp = root.path().join("temp");
+        let saved = root.path().join("saved");
+        let backup = root.path().join("backup");
+        fs::write(&target, "old").unwrap();
+        fs::write(&temp, "staged copy").unwrap();
+        let approved = capture_path_identity(&target).unwrap();
+        let stage = CopyOutput::new(capture_path_identity(&temp).unwrap());
+        // Model a change between the final observer check and the first rename.
+        fs::rename(&target, &saved).unwrap();
+        fs::write(&target, "unrelated").unwrap();
+        assert!(install_replacement(&target, &approved, &temp, &stage, &backup).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&saved).unwrap(), b"old");
+        assert!(!temp.exists() && !backup.exists());
     }
 }

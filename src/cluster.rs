@@ -22,6 +22,7 @@ use std::{
 };
 
 const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+const FRESHNESS_LIMIT: Duration = Duration::from_secs(45);
 // Includes the jump connection, target handshake, and remote metrics collection.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_PROBES: usize = 16;
@@ -429,6 +430,16 @@ impl ProbeReport {
         (index <= 100).then_some(index)
     }
 
+    pub(crate) fn load_1m(&self) -> Option<f64> {
+        self.cpu_load
+            .as_deref()?
+            .split_whitespace()
+            .next()?
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    }
+
     /// Prefer measured bytes; fall back only to summaries of physical RAM.
     pub fn memory_used_percent(&self) -> Option<u16> {
         if let Some(percent) = self.hardware.memory_percent() {
@@ -691,6 +702,64 @@ pub struct HostPlace {
     pub configured: bool,
 }
 
+/// The inventory and saved locations do not change when a search term changes.
+/// Keep one ordered catalogue and filter its indices instead of rebuilding all
+/// paths and host identities on every keystroke.
+#[derive(Debug, Default)]
+struct PlaceRows {
+    host: Option<usize>,
+    entries: Vec<HostPlace>,
+    terms: Vec<String>,
+    indices: Vec<usize>,
+    // Compatibility for callers of the public slice API. The UI reads indices.
+    slice: std::cell::OnceCell<Vec<HostPlace>>,
+}
+
+impl PlaceRows {
+    fn filter(&mut self, text: &str) {
+        self.slice.take();
+        self.indices.clear();
+        if text.is_empty() {
+            self.indices.extend(0..self.entries.len());
+            return;
+        }
+        if self.terms.is_empty() {
+            self.terms = self
+                .entries
+                .iter()
+                .map(|entry| format!("{} {}", entry.host, entry.path.display()).to_lowercase())
+                .collect();
+        }
+        let query = text.to_lowercase();
+        self.indices.extend(
+            self.terms
+                .iter()
+                .enumerate()
+                .filter_map(|(i, term)| term.contains(&query).then_some(i)),
+        );
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = &HostPlace> {
+        self.indices.iter().map(|&i| &self.entries[i])
+    }
+
+    fn get(&self, row: usize) -> Option<&HostPlace> {
+        self.indices.get(row).map(|&i| &self.entries[i])
+    }
+
+    fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    fn as_slice(&self) -> &[HostPlace] {
+        if self.indices.len() == self.entries.len() {
+            &self.entries
+        } else {
+            self.slice.get_or_init(|| self.iter().cloned().collect())
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HostSort {
     #[default]
@@ -729,6 +798,13 @@ impl HostSort {
 }
 
 #[derive(Debug)]
+struct FilterAnchor {
+    host_index: usize,
+    first_row: usize,
+    detail_offset: u16,
+}
+
+#[derive(Debug)]
 pub struct ClusterApp {
     keymap: std::sync::Arc<crate::keymap::Keymap>,
     key_state: crate::bindings::KeyState,
@@ -739,18 +815,22 @@ pub struct ClusterApp {
     history: BTreeMap<String, VecDeque<crate::metrics::MetricSample>>,
     detail_offset: u16,
     detail_limit: std::cell::Cell<u16>,
-    hardware_page_step: std::cell::Cell<u16>,
+    detail_page_step: std::cell::Cell<u16>,
+    host_first_row: std::cell::Cell<usize>,
     topology_full_width: bool,
     animation_frame: u64,
     hosts: Vec<HostConfig>,
+    order: Vec<usize>,
+    host_terms: std::cell::OnceCell<Vec<[String; 3]>>,
     visible: Vec<usize>,
     filter: String,
     filter_before: String,
     filter_origin: ClusterMode,
-    filter_anchor: Option<String>,
+    filter_anchor: Option<FilterAnchor>,
     sort: HostSort,
     sort_reverse: bool,
     snapshots: BTreeMap<String, HostSnapshot>,
+    status_counts: std::cell::OnceCell<[usize; 4]>,
     last_good_reports: BTreeMap<String, ProbeReport>,
     last_good_at: BTreeMap<String, SystemTime>,
     expired_data: BTreeSet<String>,
@@ -765,7 +845,7 @@ pub struct ClusterApp {
     next_due: BTreeMap<String, Instant>,
     failure_streak: BTreeMap<String, u32>,
     places: crate::places::Places,
-    place_choices: Vec<HostPlace>,
+    place_choices: PlaceRows,
     place_cursor: usize,
     place_query: String,
     place_message: Option<String>,
@@ -810,6 +890,8 @@ impl ClusterApp {
             help_offset: 0,
             help_context: "cluster".into(),
             overlay_origin: ClusterMode::Normal,
+            order: (0..hosts.len()).collect(),
+            host_terms: std::cell::OnceCell::new(),
             visible: (0..hosts.len()).collect(),
             filter: String::new(),
             filter_before: String::new(),
@@ -822,10 +904,12 @@ impl ClusterApp {
             history: BTreeMap::new(),
             detail_offset: 0,
             detail_limit: std::cell::Cell::new(0),
-            hardware_page_step: std::cell::Cell::new(1),
+            detail_page_step: std::cell::Cell::new(1),
+            host_first_row: std::cell::Cell::new(0),
             topology_full_width: false,
             animation_frame: 0,
             snapshots,
+            status_counts: std::cell::OnceCell::new(),
             last_good_reports: BTreeMap::new(),
             last_good_at: BTreeMap::new(),
             expired_data: BTreeSet::new(),
@@ -840,7 +924,7 @@ impl ClusterApp {
             next_due: BTreeMap::new(),
             failure_streak: BTreeMap::new(),
             places: crate::places::Places::memory(),
-            place_choices: Vec::new(),
+            place_choices: PlaceRows::default(),
             place_cursor: 0,
             place_query: String::new(),
             place_message: None,
@@ -867,11 +951,7 @@ impl ClusterApp {
     }
 
     pub fn apply(&mut self, command: ClusterCommand) {
-        let detail_step = if self.mode == ClusterMode::Hardware {
-            self.hardware_page_step.get()
-        } else {
-            5
-        };
+        let detail_step = self.detail_page_step.get();
         if matches!(self.mode, ClusterMode::Help | ClusterMode::Events) {
             let max_offset = if self.mode == ClusterMode::Events {
                 self.event_limit.get()
@@ -948,13 +1028,19 @@ impl ClusterApp {
                 self.place_query.clear();
                 self.place_cursor = 0;
                 self.place_message = None;
-                self.rebuild_places();
+                if self.place_choices.host == self.visible.get(self.cursor).copied()
+                    && !self.place_choices.entries.is_empty()
+                {
+                    self.place_choices.filter("");
+                } else {
+                    self.rebuild_places();
+                }
                 self.mode = ClusterMode::Places;
             }
             ClusterCommand::PinPlace => self.pin_configured_place(),
             ClusterCommand::ToggleAttention => {
                 self.attention_only = !self.attention_only;
-                self.rebuild_view();
+                self.refilter();
             }
             ClusterCommand::OpenEvents => {
                 self.overlay_origin = self.mode;
@@ -973,13 +1059,20 @@ impl ClusterApp {
             ClusterCommand::OpenFilter => {
                 self.filter_before = self.filter.clone();
                 self.filter_origin = self.mode;
-                self.filter_anchor = self.selected_host().map(|host| host.alias().to_owned());
+                self.filter_anchor =
+                    self.visible
+                        .get(self.cursor)
+                        .map(|&host_index| FilterAnchor {
+                            host_index,
+                            first_row: self.host_first_row.get(),
+                            detail_offset: self.detail_offset(),
+                        });
                 self.mode = ClusterMode::Filter;
             }
             ClusterCommand::ClearFilter => {
                 self.filter.clear();
                 self.attention_only = false;
-                self.rebuild_view();
+                self.refilter();
             }
             ClusterCommand::CycleSort => {
                 self.sort = self.sort.next();
@@ -1024,15 +1117,17 @@ impl ClusterApp {
             }
             ClusterCommand::Cancel => {
                 if self.mode == ClusterMode::Filter {
-                    self.filter = self.filter_before.clone();
-                    self.rebuild_view();
-                    if let Some(alias) = &self.filter_anchor
+                    self.filter = std::mem::take(&mut self.filter_before);
+                    self.refilter();
+                    if let Some(anchor) = self.filter_anchor.take()
                         && let Some(cursor) = self
                             .visible
                             .iter()
-                            .position(|index| self.hosts[*index].alias() == alias)
+                            .position(|index| *index == anchor.host_index)
                     {
                         self.cursor = cursor;
+                        self.host_first_row.set(anchor.first_row);
+                        self.detail_offset = anchor.detail_offset;
                     }
                     self.mode = self.filter_origin;
                 } else {
@@ -1123,13 +1218,10 @@ impl ClusterApp {
             self.last_attempt.insert(alias.clone(), now);
             started.push(alias.clone());
             last_index = index;
-            let mut checking = self
-                .snapshots
-                .get(alias)
-                .cloned()
-                .unwrap_or_else(|| HostSnapshot::unknown(alias));
-            checking.connection = ConnectionState::Checking;
-            self.snapshots.insert(alias.clone(), checking);
+            if let Some(snapshot) = self.snapshots.get_mut(alias) {
+                snapshot.connection = ConnectionState::Checking;
+                self.status_counts.take();
+            }
         }
         if rotate && aliases.len() > 1 && !started.is_empty() {
             self.refresh_cursor = (last_index + 1) % aliases.len();
@@ -1145,7 +1237,10 @@ impl ClusterApp {
             self.last_refresh_started = Some(now);
             self.log(format!("refreshing {} host(s)", started.len()));
         }
-        self.rebuild_view();
+        // Checking retains both the previous readings and the attention state.
+        if !started.is_empty() && self.sort == HostSort::State {
+            self.rebuild_view();
+        }
         started
     }
 
@@ -1211,10 +1306,13 @@ impl ClusterApp {
         if snapshot.connection == ConnectionState::Online && !snapshot.report.is_empty() {
             self.last_good_reports
                 .insert(alias.clone(), snapshot.report.clone());
-            self.last_good_at.insert(
-                alias.clone(),
-                snapshot.refreshed_at.unwrap_or_else(SystemTime::now),
-            );
+            let at = snapshot.refreshed_at.unwrap_or_else(SystemTime::now);
+            self.last_good_at.insert(alias.clone(), at);
+            if at.elapsed().unwrap_or_default() > FRESHNESS_LIMIT {
+                self.expired_data.insert(alias.clone());
+            } else {
+                self.expired_data.remove(&alias);
+            }
         }
         if !matches!(
             snapshot.connection,
@@ -1244,8 +1342,8 @@ impl ClusterApp {
             }
         }
         self.snapshots.insert(alias.clone(), snapshot);
-        self.update_expired_data();
-        self.rebuild_view();
+        self.status_counts.take();
+        self.update_visible_host(&alias);
         self.log(format!("{alias}: {state}"));
     }
 
@@ -1278,7 +1376,10 @@ impl ClusterApp {
                 } else if self.mode == ClusterMode::Filter {
                     match action.as_str() {
                         "cancel" => self.apply(ClusterCommand::Cancel),
-                        "submit" => self.mode = self.filter_origin,
+                        "submit" => {
+                            self.filter_anchor = None;
+                            self.mode = self.filter_origin;
+                        }
                         "up" => self.apply(ClusterCommand::Up),
                         "down" => self.apply(ClusterCommand::Down),
                         "backspace" => {
@@ -1309,8 +1410,7 @@ impl ClusterApp {
             && self.place_query.chars().count() < 256
         {
             self.place_query.push(ch);
-            self.place_cursor = 0;
-            self.rebuild_places();
+            self.filter_places();
         } else if self.mode == ClusterMode::Filter
             && !ch.is_control()
             && self.filter.chars().count() < 256
@@ -1321,7 +1421,7 @@ impl ClusterApp {
     }
 
     fn update_filter_results(&mut self) {
-        self.rebuild_view();
+        self.refilter();
         if let Some(cursor) = self.visible.iter().position(|index| {
             self.hosts[*index]
                 .alias()
@@ -1388,7 +1488,7 @@ impl ClusterApp {
                 ClusterCommand::ShowTopologyTrends,
             ),
             Action::new(
-                "Show topology with full-width meters",
+                "Topology with full-width meters",
                 "3",
                 ClusterCommand::ShowTopologyMeters,
             ),
@@ -1402,13 +1502,21 @@ impl ClusterApp {
             Action::new("Reverse host sort", "V", ClusterCommand::ReverseSort),
             Action::new("Refresh all hosts", "r", ClusterCommand::RefreshAll),
             Action::new(
-                "Toggle hosts needing attention",
+                if self.attention_only {
+                    "Show all matching hosts"
+                } else {
+                    "Show hosts needing attention"
+                },
                 "a",
                 ClusterCommand::ToggleAttention,
             ),
             Action::new("State change events", "E", ClusterCommand::OpenEvents),
             Action::new(
-                "Pause / resume automatic refresh",
+                if self.refresh_paused {
+                    "Resume automatic refresh"
+                } else {
+                    "Pause automatic refresh"
+                },
                 "P",
                 ClusterCommand::TogglePause,
             ),
@@ -1418,7 +1526,7 @@ impl ClusterApp {
                 ClusterCommand::OpenPlaces,
             ),
             Action::new(
-                "Pin / unpin configured work directory",
+                "Pin / unpin configured workdir",
                 "B",
                 ClusterCommand::PinPlace,
             ),
@@ -1539,7 +1647,13 @@ impl ClusterApp {
         self.rebuild_places();
     }
     pub fn place_choices(&self) -> &[HostPlace] {
-        &self.place_choices
+        self.place_choices.as_slice()
+    }
+    pub(crate) fn visible_places(&self) -> impl ExactSizeIterator<Item = &HostPlace> {
+        self.place_choices.iter()
+    }
+    pub(crate) fn selected_place(&self) -> Option<&HostPlace> {
+        self.place_choices.get(self.place_cursor)
     }
     pub fn place_cursor(&self) -> usize {
         self.place_cursor
@@ -1558,31 +1672,51 @@ impl ClusterApp {
     }
 
     fn rebuild_places(&mut self) {
-        let mut choices =
-            self.places
-                .entries()
-                .iter()
-                .map(|place| HostPlace {
-                    host: place.host.clone(),
-                    identity: place.identity.clone(),
-                    path: place.path.clone(),
-                    pinned: place.pinned,
-                    valid: self.hosts.iter().any(|host| {
-                        host.place_scope() == (place.host.clone(), place.identity.clone())
-                    }),
-                    configured: false,
-                })
-                .collect::<Vec<_>>();
+        let mut choices = Vec::new();
+        let mut saved = BTreeMap::new();
+        for place in self.places.entries() {
+            // A saved alias may still exist while pointing to a new account or
+            // route. Only validate it against the complete registered scope.
+            saved
+                .entry((place.host.as_str(), place.identity.as_str()))
+                .or_insert_with(Vec::new)
+                .push(choices.len());
+            choices.push(HostPlace {
+                host: place.host.clone(),
+                identity: place.identity.clone(),
+                path: place.path.clone(),
+                pinned: place.pinned,
+                valid: false,
+                configured: false,
+            });
+        }
+
+        let mut local_dirs = BTreeSet::new();
         for host in &self.hosts {
-            let Some(path) = host.workdir().filter(|path| Path::new(path).is_absolute()) else {
+            let workdir = host
+                .workdir()
+                .map(Path::new)
+                .filter(|path| path.is_absolute());
+            if workdir.is_none() && saved.is_empty() {
                 continue;
-            };
+            }
             let (scope, identity) = host.place_scope();
-            if let Some(place) = choices.iter_mut().find(|place| {
-                place.host == scope && place.identity == identity && place.path == Path::new(path)
-            }) {
-                place.configured = true;
-            } else {
+            let mut present = false;
+            if let Some(indices) = saved.get(&(scope.as_str(), identity.as_str())) {
+                for &index in indices {
+                    let place = &mut choices[index];
+                    place.valid = true;
+                    if !present && workdir == Some(place.path.as_path()) {
+                        place.configured = true;
+                        present = true;
+                    }
+                }
+            }
+            // Locally bound aliases all share the same local scope.
+            if let Some(path) = workdir
+                && !present
+                && (host.kind() != HostKind::Local || local_dirs.insert(path))
+            {
                 choices.push(HostPlace {
                     host: scope,
                     identity,
@@ -1594,23 +1728,36 @@ impl ClusterApp {
             }
         }
         let selected = self.selected_host().map(HostConfig::place_scope);
-        // Stable sorting preserves the store's recency order within each group.
+        // Stable sort preserves recency and inventory order inside each group.
         choices.sort_by_key(|place| {
-            (
-                selected.as_ref() != Some(&(place.host.clone(), place.identity.clone())),
-                !place.pinned,
-            )
+            let primary = selected
+                .as_ref()
+                .is_some_and(|(host, id)| host == &place.host && id == &place.identity);
+            (!primary, !place.pinned)
         });
-        let query = self.place_query.to_lowercase();
-        choices.retain(|place| {
-            format!("{} {}", place.host, place.path.display())
-                .to_lowercase()
-                .contains(&query)
-        });
-        self.place_choices = choices;
+        self.place_choices = PlaceRows {
+            host: self.visible.get(self.cursor).copied(),
+            entries: choices,
+            ..Default::default()
+        };
+        self.place_choices.filter(&self.place_query);
         self.place_cursor = self
             .place_cursor
             .min(self.place_choices.len().saturating_sub(1));
+    }
+
+    fn filter_places(&mut self) {
+        self.place_cursor = 0;
+        self.place_message = None;
+        self.place_choices.filter(&self.place_query);
+    }
+
+    fn record_workbench_visit(&mut self, host: &HostConfig, path: &Path) {
+        let (scope, identity) = host.place_scope();
+        match self.places.visit(&scope, &identity, path) {
+            Ok(()) => self.rebuild_places(),
+            Err(error) => self.log(format!("Places: {error}")),
+        }
     }
 
     fn pin_configured_place(&mut self) {
@@ -1635,33 +1782,36 @@ impl ClusterApp {
     }
 
     fn handle_place_action(&mut self, action: &str) -> Option<ClusterCommand> {
-        let choice = self.place_choices.get(self.place_cursor).cloned();
         match action {
             "cancel" => {
                 self.mode = self.overlay_origin;
                 self.pending_workbench = None;
             }
-            "down" => {
-                self.place_cursor = self
-                    .place_cursor
-                    .saturating_add(1)
-                    .min(self.place_choices.len().saturating_sub(1))
+            "down" | "up" | "first" | "last" => {
+                let end = self.place_choices.len().saturating_sub(1);
+                let next = match action {
+                    "down" => self.place_cursor.saturating_add(1).min(end),
+                    "up" => self.place_cursor.saturating_sub(1),
+                    "first" => 0,
+                    _ => end,
+                };
+                if self.place_cursor != next {
+                    self.place_message = None;
+                    self.place_cursor = next;
+                }
             }
-            "up" => self.place_cursor = self.place_cursor.saturating_sub(1),
-            "first" => self.place_cursor = 0,
-            "last" => self.place_cursor = self.place_choices.len().saturating_sub(1),
             "backspace" => {
                 self.place_query.pop();
-                self.place_cursor = 0;
-                self.rebuild_places();
+                self.filter_places();
             }
             "submit" => {
-                if let Some(choice) = choice {
+                if let Some(choice) = self.selected_place().cloned() {
                     let host = self
                         .hosts
                         .iter()
                         .find(|host| {
-                            host.place_scope() == (choice.host.clone(), choice.identity.clone())
+                            let (name, id) = host.place_scope();
+                            name == choice.host && id == choice.identity
                         })
                         .cloned();
                     if let Some(mut host) = host {
@@ -1682,7 +1832,7 @@ impl ClusterApp {
                 }
             }
             "pin_place" | "remove_place" => {
-                if let Some(choice) = choice {
+                if let Some(choice) = self.selected_place().cloned() {
                     let result = if action == "pin_place" {
                         self.places
                             .toggle_pin(&choice.host, &choice.identity, &choice.path)
@@ -1699,10 +1849,18 @@ impl ClusterApp {
                         Err(error) => error.to_string(),
                     });
                     self.rebuild_places();
+                    // Pinning changes sort order, not which directory Enter opens.
+                    if let Some(index) = self.place_choices.iter().position(|place| {
+                        place.host == choice.host
+                            && place.identity == choice.identity
+                            && place.path == choice.path
+                    }) {
+                        self.place_cursor = index;
+                    }
                 }
             }
             "clear_recent" => {
-                if let Some(choice) = choice {
+                if let Some(choice) = self.selected_place().cloned() {
                     self.place_message = Some(
                         match self.places.clear_recent(&choice.host, &choice.identity) {
                             Ok(()) => {
@@ -1732,7 +1890,24 @@ impl ClusterApp {
         self.detail_limit.set(limit);
     }
     pub fn set_hardware_viewport(&self, rows: u16) {
-        self.hardware_page_step.set(rows.saturating_sub(1).max(1));
+        self.detail_page_step.set(rows.saturating_sub(1).max(1));
+    }
+    pub(crate) fn set_detail_viewport(&self, rows: u16) {
+        // Retain five-line detail steps except when that would skip rows.
+        self.detail_page_step
+            .set(rows.saturating_sub(1).clamp(1, 5));
+    }
+    pub(crate) fn host_view_start(&self, rows: usize) -> usize {
+        let first = self
+            .host_first_row
+            .get()
+            .clamp(
+                self.cursor.saturating_sub(rows.saturating_sub(1)),
+                self.cursor,
+            )
+            .min(self.visible.len().saturating_sub(rows));
+        self.host_first_row.set(first);
+        first
     }
     pub(crate) fn animation_phase(&self) -> usize {
         (self.animation_frame % 4) as usize
@@ -1747,7 +1922,7 @@ impl ClusterApp {
         let frame = (elapsed.as_millis() / 250) as u64;
         if enabled
             && self.is_refreshing()
-            && self.mode != ClusterMode::Help
+            && !matches!(self.mode, ClusterMode::Help | ClusterMode::Places)
             && self.actions.is_none()
             && frame != self.animation_frame
         {
@@ -1790,31 +1965,34 @@ impl ClusterApp {
             if self.sort_reverse { "desc" } else { "asc" }
         )
     }
+    pub(crate) fn sort(&self) -> HostSort {
+        self.sort
+    }
 
-    fn rebuild_view(&mut self) {
-        let selected = self.selected_host().map(|host| host.alias().to_owned());
-        let query = self.filter.to_lowercase();
-        let mut visible = (0..self.hosts.len())
-            .filter(|index| {
-                let host = &self.hosts[*index];
-                (!self.attention_only || self.needs_attention(host.alias()))
-                    && [host.alias(), host.address(), host.role()]
-                        .iter()
-                        .any(|s| s.to_lowercase().contains(&query))
-            })
-            .collect::<Vec<_>>();
+    fn host_terms(&self, index: usize) -> &[String; 3] {
+        &self.host_terms.get_or_init(|| {
+            self.hosts
+                .iter()
+                .map(|host| [host.alias(), host.address(), host.role()].map(str::to_lowercase))
+                .collect()
+        })[index]
+    }
+
+    fn matches_host(&self, index: usize, query: &str) -> bool {
+        let host = &self.hosts[index];
+        (!self.attention_only || self.needs_attention(host.alias()))
+            && (query.is_empty()
+                || self
+                    .host_terms(index)
+                    .iter()
+                    .any(|field| field.contains(query)))
+    }
+
+    fn compare_hosts(&self, a: usize, b: usize) -> std::cmp::Ordering {
         let metric = |index: usize| -> Option<f64> {
             let snapshot = self.snapshots.get(self.hosts[index].alias())?;
             match self.sort {
-                HostSort::Load => snapshot
-                    .report
-                    .cpu_load
-                    .as_deref()?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite() && *v >= 0.0),
+                HostSort::Load => snapshot.report.load_1m(),
                 HostSort::Memory => snapshot.report.memory_used_percent().map(f64::from),
                 HostSort::Disk => snapshot
                     .report
@@ -1826,53 +2004,151 @@ impl ClusterApp {
                 _ => None,
             }
         };
-        visible.sort_by(|a, b| {
-            use std::cmp::Ordering;
-            let ordering = match self.sort {
-                HostSort::Inventory => a.cmp(b),
-                HostSort::Alias => self.hosts[*a]
-                    .alias()
-                    .to_lowercase()
-                    .cmp(&self.hosts[*b].alias().to_lowercase()),
-                HostSort::State => {
-                    let rank = |index: usize| match self
-                        .snapshots
-                        .get(self.hosts[index].alias())
-                        .map(|s| s.connection)
-                        .unwrap_or(ConnectionState::Unknown)
-                    {
-                        ConnectionState::Offline
-                        | ConnectionState::Timeout
-                        | ConnectionState::AuthFailed => 0,
-                        ConnectionState::Stale => 1,
-                        ConnectionState::Unknown => 2,
-                        ConnectionState::Checking => 3,
-                        ConnectionState::Online => 4,
-                    };
-                    rank(*a).cmp(&rank(*b))
-                }
-                _ => match (metric(*a), metric(*b)) {
-                    (Some(a), Some(b)) => a.total_cmp(&b),
-                    (Some(_), None) => return Ordering::Less,
-                    (None, Some(_)) => return Ordering::Greater,
-                    (None, None) => Ordering::Equal,
-                },
-            };
-            let ordering = if self.sort_reverse {
-                ordering.reverse()
-            } else {
-                ordering
-            };
-            ordering.then_with(|| self.hosts[*a].alias().cmp(self.hosts[*b].alias()))
-        });
-        self.visible = visible;
+        use std::cmp::Ordering;
+        let ordering = match self.sort {
+            HostSort::Inventory => a.cmp(&b),
+            HostSort::Alias => self.host_terms(a)[0].cmp(&self.host_terms(b)[0]),
+            HostSort::State => {
+                let rank = |index: usize| match self
+                    .snapshots
+                    .get(self.hosts[index].alias())
+                    .map(|s| self.display_state(s))
+                    .unwrap_or(ConnectionState::Unknown)
+                {
+                    ConnectionState::Offline
+                    | ConnectionState::Timeout
+                    | ConnectionState::AuthFailed => 0,
+                    ConnectionState::Stale => 1,
+                    ConnectionState::Unknown => 2,
+                    ConnectionState::Checking => 3,
+                    ConnectionState::Online => 4,
+                };
+                rank(a).cmp(&rank(b))
+            }
+            _ => match (metric(a), metric(b)) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                (Some(_), None) => return Ordering::Less,
+                (None, Some(_)) => return Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+        };
+        let ordering = if self.sort_reverse {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+        ordering.then_with(|| self.hosts[a].alias().cmp(self.hosts[b].alias()))
+    }
+
+    fn restore_selection(&mut self, selected: Option<usize>) {
         self.cursor = selected
-            .and_then(|alias| {
-                self.visible
-                    .iter()
-                    .position(|index| self.hosts[*index].alias() == alias)
-            })
+            .and_then(|index| self.visible.iter().position(|i| *i == index))
             .unwrap_or(0);
+        if self.visible.get(self.cursor).copied() != selected {
+            self.detail_offset = 0;
+            if let Some(menu) = self.actions.as_mut() {
+                // The attention filter may drop a host during automatic
+                // refresh. Never redirect an open menu to its replacement.
+                menu.disable_where(
+                    |command| {
+                        matches!(
+                            command,
+                            ClusterCommand::OpenSession
+                                | ClusterCommand::OpenWorkbench
+                                | ClusterCommand::RefreshSelected
+                                | ClusterCommand::PinPlace
+                                | ClusterCommand::OpenDetail
+                                | ClusterCommand::OpenHardware
+                                | ClusterCommand::DetailDown
+                                | ClusterCommand::DetailUp
+                                | ClusterCommand::TopologyParent
+                                | ClusterCommand::TopologyChild
+                        )
+                    },
+                    "Host changed. Reopen actions.",
+                );
+            }
+        }
+    }
+
+    /// Build a sort order across the whole inventory, including hidden hosts.
+    /// Backspacing can widen the filter without a second sort.
+    fn rebuild_view(&mut self) {
+        let mut order = (0..self.hosts.len()).collect::<Vec<_>>();
+        if self.sort == HostSort::Inventory {
+            if self.sort_reverse {
+                order.reverse();
+            }
+        } else {
+            order.sort_unstable_by(|a, b| self.compare_hosts(*a, *b));
+        }
+        self.order = order;
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        let selected = self.visible.get(self.cursor).copied();
+        let query = self.filter.to_lowercase();
+        let mut visible = std::mem::take(&mut self.visible);
+        visible.clear();
+        if query.is_empty() && !self.attention_only {
+            visible.extend_from_slice(&self.order);
+        } else {
+            visible.extend(
+                self.order
+                    .iter()
+                    .copied()
+                    .filter(|&index| self.matches_host(index, &query)),
+            );
+        }
+        self.visible = visible;
+        self.restore_selection(selected);
+    }
+
+    // A single reading can only move its own row, even when the filter hides
+    // that row. Keep the cached full order and its visible projection in sync.
+    fn update_visible_host(&mut self, alias: &str) {
+        let rank_changes = !matches!(self.sort, HostSort::Inventory | HostSort::Alias);
+        if !self.attention_only && !rank_changes {
+            return;
+        }
+        let Some(index) = self.hosts.iter().position(|host| host.alias() == alias) else {
+            return;
+        };
+        let selected = self.visible.get(self.cursor).copied();
+        if rank_changes {
+            let old = self
+                .order
+                .iter()
+                .position(|&i| i == index)
+                .expect("inventory index in sort order");
+            self.order.remove(old);
+            let pos = self
+                .order
+                .partition_point(|&i| self.compare_hosts(i, index).is_lt());
+            self.order.insert(pos, index);
+        }
+
+        if !self.attention_only && self.filter.is_empty() {
+            self.visible.clone_from(&self.order);
+        } else {
+            let previous = self.visible.iter().position(|&i| i == index);
+            let show = if self.attention_only {
+                self.matches_host(index, &self.filter.to_lowercase())
+            } else {
+                previous.is_some()
+            };
+            if let Some(position) = previous {
+                self.visible.remove(position);
+            }
+            if show {
+                let position = self
+                    .visible
+                    .partition_point(|&i| self.compare_hosts(i, index).is_lt());
+                self.visible.insert(position, index);
+            }
+        }
+        self.restore_selection(selected);
     }
 
     pub fn cursor(&self) -> usize {
@@ -1896,6 +2172,26 @@ impl ClusterApp {
 
     pub fn online_count(&self) -> usize {
         self.count_state(ConnectionState::Online)
+    }
+
+    /// The header counts depend only on the last readings and their freshness.
+    pub(crate) fn status_counts(&self) -> [usize; 4] {
+        *self.status_counts.get_or_init(|| {
+            let mut counts = [0; 4];
+            for snapshot in self.snapshots.values() {
+                let bucket = match self.display_state(snapshot) {
+                    ConnectionState::Online => 0,
+                    ConnectionState::Stale => 1,
+                    ConnectionState::Offline
+                    | ConnectionState::Timeout
+                    | ConnectionState::AuthFailed => 2,
+                    ConnectionState::Checking => 3,
+                    ConnectionState::Unknown => continue,
+                };
+                counts[bucket] += 1;
+            }
+            counts
+        })
     }
 
     pub fn offline_count(&self) -> usize {
@@ -1928,12 +2224,29 @@ impl ClusterApp {
             .get(alias)
             .map(|at| at.elapsed().unwrap_or_default())
     }
+    pub(crate) fn data_expired(&self, alias: &str) -> bool {
+        self.expired_data.contains(alias)
+    }
+    /// The last successful connection remains an online observation. In
+    /// resource summaries, mark its readings old after the freshness window.
+    pub(crate) fn display_state(&self, snapshot: &HostSnapshot) -> ConnectionState {
+        if snapshot.connection == ConnectionState::Online && self.data_expired(&snapshot.alias) {
+            ConnectionState::Stale
+        } else {
+            snapshot.connection
+        }
+    }
     /// Update freshness-derived visibility without starting a probe.
     pub fn tick_freshness(&mut self) -> bool {
         if !self.update_expired_data() {
             return false;
         }
-        self.rebuild_view();
+        self.status_counts.take();
+        if self.sort == HostSort::State {
+            self.rebuild_view();
+        } else if self.attention_only {
+            self.refilter();
+        }
         true
     }
 
@@ -1941,7 +2254,7 @@ impl ClusterApp {
         let now = SystemTime::now();
         let mut changed = false;
         for (alias, at) in &self.last_good_at {
-            if now.duration_since(*at).unwrap_or_default() > Duration::from_secs(45) {
+            if now.duration_since(*at).unwrap_or_default() > FRESHNESS_LIMIT {
                 if !self.expired_data.contains(alias) {
                     self.expired_data.insert(alias.clone());
                     changed = true;
@@ -1955,7 +2268,9 @@ impl ClusterApp {
     pub fn set_disk_threshold(&mut self, threshold: u16) -> Result<()> {
         anyhow::ensure!(threshold <= 100, "disk threshold must be from 0 to 100");
         self.disk_threshold = threshold;
-        self.rebuild_view();
+        if self.attention_only {
+            self.refilter();
+        }
         Ok(())
     }
     pub fn attention_reason(&self, alias: &str) -> Option<String> {
@@ -2015,48 +2330,101 @@ impl ClusterApp {
         !self.refreshing.is_empty()
     }
 
+    fn next_attempt(&self, alias: &str, interval: Duration, now: Instant) -> Instant {
+        self.next_due
+            .get(alias)
+            .copied()
+            .or_else(|| self.last_attempt.get(alias).map(|at| *at + interval))
+            .unwrap_or(now)
+    }
+
     fn refresh_due(&self, interval: Duration) -> bool {
-        !self.refresh_paused
-            && self.active_probes.len() < MAX_CONCURRENT_PROBES
-            && !self.scheduled_aliases(interval).is_empty()
+        if self.refresh_paused || self.active_probes.len() >= MAX_CONCURRENT_PROBES {
+            return false;
+        }
+        let now = Instant::now();
+        self.hosts.iter().any(|host| {
+            !self.active_probes.contains_key(host.alias())
+                && self.next_attempt(host.alias(), interval, now) <= now
+        })
+    }
+
+    /// Crossterm returns as soon as input arrives. Only work that cannot wake
+    /// its poller (probe/update results and timers) needs a timeout.
+    fn poll_timeout(&self, update_pending: bool) -> Duration {
+        let now = Instant::now();
+        if !self.active_probes.is_empty() {
+            return self
+                .refresh_deadlines
+                .values()
+                .map(|deadline| deadline.saturating_duration_since(now))
+                .fold(Duration::from_millis(100), Duration::min);
+        }
+        let mut wait = if update_pending {
+            Duration::from_millis(250)
+        } else {
+            // Periodically reconcile wall-clock changes even when paused.
+            DEFAULT_REFRESH_INTERVAL
+        };
+        if !self.refresh_paused {
+            for host in &self.hosts {
+                let due = self.next_attempt(host.alias(), DEFAULT_REFRESH_INTERVAL, now);
+                wait = wait.min(due.saturating_duration_since(now));
+            }
+        }
+        let wall = SystemTime::now();
+        for (alias, at) in &self.last_good_at {
+            let age = wall.duration_since(*at).unwrap_or_default();
+            if age <= FRESHNESS_LIMIT {
+                wait = wait.min((FRESHNESS_LIMIT - age) + Duration::from_millis(1));
+            } else if !self.expired_data.contains(alias) {
+                // Crossed the threshold between tick_freshness and drawing.
+                return Duration::ZERO;
+            }
+        }
+        wait
     }
 
     fn scheduled_aliases(&self, interval: Duration) -> Vec<String> {
-        if self.refresh_paused {
+        let slots = MAX_CONCURRENT_PROBES.saturating_sub(self.active_probes.len());
+        if self.refresh_paused || slots == 0 {
             return Vec::new();
         }
         let now = Instant::now();
-        let selected = self.selected_host().map(HostConfig::alias);
-        let mut aliases = self
-            .hosts
-            .iter()
-            .filter(|host| {
-                !self.active_probes.contains_key(host.alias())
-                    && self
-                        .next_due
-                        .get(host.alias())
-                        .map(|due| *due <= now)
-                        .unwrap_or_else(|| {
-                            self.last_attempt
-                                .get(host.alias())
-                                .is_none_or(|at| at.elapsed() >= interval)
-                        })
-            })
-            .map(|host| host.alias().to_owned())
-            .collect::<Vec<_>>();
-        // Never-probed and oldest-attempt hosts win. The selected host wins a
-        // tie, so priority cannot starve hosts in a larger inventory.
-        aliases.sort_by_key(|alias| {
-            (
-                self.last_attempt.get(alias).copied(),
-                selected != Some(alias.as_str()),
-            )
-        });
-        aliases
+        let selected = self.visible.get(self.cursor).copied();
+        // Keep only the next batch. The largest (least eligible) tuple is on
+        // top, so a more eligible host can replace it without sorting all rows.
+        // The inventory index retains the old stable tie order.
+        let mut batch = std::collections::BinaryHeap::with_capacity(slots);
+        for (index, host) in self.hosts.iter().enumerate() {
+            if self.active_probes.contains_key(host.alias())
+                || self.next_attempt(host.alias(), interval, now) > now
+            {
+                continue;
+            }
+            let rank = (
+                self.last_attempt.get(host.alias()).copied(),
+                selected != Some(index),
+                index,
+            );
+            if batch.len() < slots {
+                batch.push(rank);
+            } else if let Some(mut last) = batch.peek_mut()
+                && rank < *last
+            {
+                *last = rank;
+            }
+        }
+        batch
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(_, _, index)| self.hosts[index].alias().to_owned())
+            .collect()
     }
 
     fn count_state(&self, state: ConnectionState) -> usize {
-        self.host_snapshots()
+        self.snapshots
+            .values()
             .filter(|snapshot| snapshot.connection == state)
             .count()
     }
@@ -2086,13 +2454,8 @@ impl ClusterApp {
     }
 
     fn has_host_alias(&self, alias: &str) -> bool {
-        self.hosts.iter().any(|host| host.alias() == alias)
-    }
-
-    fn host_snapshots(&self) -> impl Iterator<Item = &HostSnapshot> {
-        self.hosts
-            .iter()
-            .filter_map(|host| self.snapshots.get(host.alias()))
+        // The inventory is immutable and starts with one snapshot per alias.
+        self.snapshots.contains_key(alias)
     }
 
     fn next_refresh_token(&mut self) -> u64 {
@@ -2153,27 +2516,37 @@ impl ClusterApp {
         if self.mode == ClusterMode::Topology {
             self.overview = ClusterMode::Normal;
         }
+        self.detail_offset = 0;
         self.mode = self.overview;
     }
 
     /// Return a cursor in the filtered host list, using the order displayed in the map.
     fn topology_cursor(&self, command: ClusterCommand) -> Option<usize> {
         let current = self.selected_host()?;
-        let nodes = crate::topology::ordered_hosts(self);
-        let position = nodes
-            .iter()
-            .position(|node| node.alias() == current.alias())?;
-        let target = match command {
-            ClusterCommand::Down => nodes.get(position + 1).copied(),
-            ClusterCommand::Up => nodes.get(position.checked_sub(1)?).copied(),
-            ClusterCommand::First => nodes.first().copied(),
-            ClusterCommand::Last => nodes.last().copied(),
-            ClusterCommand::TopologyParent => crate::topology::parent(self, current),
-            ClusterCommand::TopologyChild => nodes.into_iter().find(|node| {
-                crate::topology::parent(self, node)
-                    .is_some_and(|parent| parent.alias() == current.alias())
-            }),
-            _ => None,
+        // A parent's direct children keep their order from the filtered table.
+        // Looking up every sibling's parent would repeatedly scan the fleet.
+        if command == ClusterCommand::TopologyChild {
+            if current.kind() == HostKind::Server {
+                return None;
+            }
+            return self
+                .visible_hosts()
+                .position(|host| crate::topology::is_child_of(host, current));
+        }
+        let target = if command == ClusterCommand::TopologyParent {
+            crate::topology::parent(self, current)
+        } else {
+            let nodes = crate::topology::ordered_hosts(self);
+            let position = nodes
+                .iter()
+                .position(|node| node.alias() == current.alias())?;
+            match command {
+                ClusterCommand::Down => nodes.get(position + 1).copied(),
+                ClusterCommand::Up => nodes.get(position.checked_sub(1)?).copied(),
+                ClusterCommand::First => nodes.first().copied(),
+                ClusterCommand::Last => nodes.last().copied(),
+                _ => None,
+            }
         }?;
         self.visible
             .iter()
@@ -2217,6 +2590,41 @@ pub fn run_with_inventory(inventory: ClusterInventory) -> Result<()> {
     run_inventory_with_keymap(inventory, crate::keymap::Keymap::default())
 }
 
+/// Reuse the earliest refresh/freshness deadline while typing or resizing.
+/// Armed only when every probe has been collected. A clock adjustment,
+/// manual refresh or pause toggle must resume regular scheduling immediately.
+#[derive(Debug, Clone, Copy)]
+struct IdleDeadline {
+    started: Instant,
+    wall: SystemTime,
+    wait: Duration,
+    paused: bool,
+}
+
+impl IdleDeadline {
+    fn arm(app: &ClusterApp, updating: bool) -> Option<Self> {
+        if !app.active_probes.is_empty() {
+            return None;
+        }
+        Some(Self {
+            started: Instant::now(),
+            wall: SystemTime::now(),
+            wait: app.poll_timeout(updating),
+            paused: app.refresh_paused,
+        })
+    }
+
+    fn remaining(self, app: &ClusterApp) -> Option<Duration> {
+        if app.refresh_paused != self.paused || !app.active_probes.is_empty() {
+            return None;
+        }
+        // Freshness is wall time, refreshes use the monotonic clock. Sleep
+        // can advance the former by more. A backwards jump invalidates both.
+        let elapsed = self.started.elapsed().max(self.wall.elapsed().ok()?);
+        self.wait.checked_sub(elapsed).filter(|d| !d.is_zero())
+    }
+}
+
 fn run_inventory_with_keymap(
     inventory: ClusterInventory,
     keymap: crate::keymap::Keymap,
@@ -2244,25 +2652,23 @@ fn run_inventory_with_keymap(
     let animation_started = Instant::now();
     let motion = crate::theme::motion_enabled();
 
+    let mut idle: Option<IdleDeadline> = None;
     while !app.should_quit() {
         dirty |= updates.poll();
         workers.reap();
-        if app.tick_freshness() {
-            dirty = true;
-        }
-        if app.animate(animation_started.elapsed(), motion) {
-            dirty = true;
-        }
-        if drain_snapshots(&mut app, &rx) {
-            dirty = true;
-        }
-        if app.mark_timed_out_refreshes() {
-            dirty = true;
-        }
-
-        if app.refresh_due(DEFAULT_REFRESH_INTERVAL) {
-            start_scheduled_refresh(&mut app, tx.clone(), &mut workers);
-            dirty = true;
+        if idle.is_none_or(|timer| timer.remaining(&app).is_none()) {
+            let mut changed = app.tick_freshness();
+            changed |= app.animate(animation_started.elapsed(), motion);
+            changed |= drain_snapshots(&mut app, &rx);
+            changed |= app.mark_timed_out_refreshes();
+            if app.refresh_due(DEFAULT_REFRESH_INTERVAL) {
+                start_scheduled_refresh(&mut app, tx.clone(), &mut workers);
+                changed = true;
+            }
+            // Places covers all host data. Continue collecting probes, but
+            // avoid drawing a frame for rows that are not on screen.
+            dirty |= changed && app.mode() != ClusterMode::Places;
+            idle = IdleDeadline::arm(&app, updates.is_pending());
         }
 
         if dirty {
@@ -2272,7 +2678,11 @@ fn run_inventory_with_keymap(
             })?;
             dirty = false;
         }
-        if event::poll(Duration::from_millis(100))? {
+        let wait = match idle {
+            Some(timer) => timer.remaining(&app).unwrap_or_default(),
+            None => app.poll_timeout(updates.is_pending()),
+        };
+        if event::poll(wait)? {
             match event::read()? {
                 Event::Key(key) => {
                     dirty = true;
@@ -2357,8 +2767,8 @@ fn start_refresh_all(
     tx: mpsc::Sender<ProbeSnapshot>,
     workers: &mut ProbeWorkers,
 ) {
-    let hosts = app.hosts().to_vec();
-    let aliases = hosts
+    let aliases = app
+        .hosts()
         .iter()
         .map(|host| host.alias().to_string())
         .collect::<Vec<_>>();
@@ -2568,10 +2978,7 @@ fn open_selected_workbench(app: &mut ClusterApp, guard: &TerminalGuard) -> Resul
             if status.success()
                 && let Some(path) = host.workdir().filter(|path| Path::new(path).is_absolute())
             {
-                let (scope, identity) = host.place_scope();
-                if let Err(error) = app.places.visit(&scope, &identity, Path::new(path)) {
-                    app.log(format!("Places: {error}"));
-                }
+                app.record_workbench_visit(&host, Path::new(path));
             }
         }
         Err(err) => app.log(format!("tersh failed: {}: {err}", host.alias())),
@@ -3085,6 +3492,179 @@ mod tests {
     use std::{collections::BTreeSet, sync::Mutex};
 
     static PROBE_TEMP_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn completed_visit_updates_the_place_catalogue_on_the_same_host() {
+        let host = test_host("station");
+        let mut app = ClusterApp::new(vec![host.clone()]);
+        let mut saved = crate::places::Places::memory();
+        let (name, id) = host.place_scope();
+        saved.visit(&name, &id, Path::new("/previous")).unwrap();
+        app.set_places(saved);
+        app.record_workbench_visit(&host, Path::new("/latest"));
+        app.apply(ClusterCommand::OpenPlaces);
+        assert_eq!(app.place_choices()[0].path, Path::new("/latest"));
+        assert_eq!(app.place_choices().len(), 2);
+    }
+
+    #[test]
+    fn eligible_refresh_batch_is_bounded_and_preserves_tie_order() {
+        let mut app = ClusterApp::new((0..64).map(|i| test_host(&format!("h-{i:02}"))).collect());
+        app.apply(ClusterCommand::Last);
+        let active = app.begin_refresh(&["h-00".into(), "h-03".into()]);
+        let chosen = app.scheduled_aliases(DEFAULT_REFRESH_INTERVAL);
+        assert_eq!(chosen.len(), MAX_CONCURRENT_PROBES - active.len());
+        assert_eq!(&chosen[..4], &["h-63", "h-01", "h-02", "h-04"]);
+        assert!(!chosen.iter().any(|v| active.contains(v)));
+        app.begin_refresh(&chosen);
+        assert!(app.scheduled_aliases(DEFAULT_REFRESH_INTERVAL).is_empty());
+    }
+
+    #[test]
+    fn header_counts_track_freshness_and_active_probe_transitions() {
+        let mut app = ClusterApp::new(vec![test_host("a"), test_host("b")]);
+        assert_eq!(app.status_counts(), [0, 0, 0, 0]);
+        app.begin_refresh(&["a".into(), "b".into()]);
+        assert_eq!(app.status_counts(), [0, 0, 0, 2]);
+        app.apply_completed_refresh_snapshot(HostSnapshot::online(
+            "a",
+            ProbeReport::parse("load=1"),
+            3,
+        ));
+        app.apply_completed_refresh_snapshot(HostSnapshot::offline("b", "demo"));
+        assert_eq!(app.status_counts(), [1, 0, 1, 0]);
+        app.last_good_at
+            .insert("a".into(), SystemTime::now() - Duration::from_secs(46));
+        assert!(app.tick_freshness());
+        assert_eq!(app.status_counts(), [0, 1, 1, 0]);
+        app.last_good_at.insert("a".into(), SystemTime::now());
+        assert!(app.tick_freshness());
+        assert_eq!(app.status_counts(), [1, 0, 1, 0]);
+        app.begin_refresh(&["a".into()]);
+        assert_eq!(app.status_counts(), [0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn keyboard_activity_cannot_extend_a_deadline_or_delay_a_manual_probe() {
+        let mut app = ClusterApp::new(vec![test_host("a"), test_host("b")]);
+        let reading = || ProbeReport::parse("load=1");
+        for name in ["a", "b"] {
+            app.apply_snapshot(HostSnapshot::online(name, reading(), 3));
+        }
+        let timer = IdleDeadline::arm(&app, false).unwrap();
+        let start = timer.remaining(&app).unwrap();
+        app.apply(ClusterCommand::Down);
+        assert!(timer.remaining(&app).unwrap() <= start);
+        let mut advanced = timer;
+        advanced.wall -= Duration::from_secs(30);
+        assert!(advanced.remaining(&app).is_none());
+        advanced = timer;
+        advanced.wall += Duration::from_secs(30);
+        assert!(advanced.remaining(&app).is_none());
+        advanced = timer;
+        advanced.started -= Duration::from_secs(30);
+        assert!(advanced.remaining(&app).is_none());
+        app.apply(ClusterCommand::TogglePause);
+        assert!(timer.remaining(&app).is_none());
+        let paused = IdleDeadline::arm(&app, false).unwrap();
+        assert!(paused.remaining(&app).is_some());
+        app.begin_refresh(&["a".into()]);
+        assert!(paused.remaining(&app).is_none());
+        assert!(IdleDeadline::arm(&app, false).is_none());
+    }
+
+    #[test]
+    fn idle_poll_waits_for_real_work_and_respects_deadlines_while_paused() {
+        let mut app = ClusterApp::new(vec![test_host("a"), test_host("b")]);
+        assert!(
+            app.poll_timeout(false).is_zero(),
+            "unprobed hosts are due now"
+        );
+        app.begin_refresh(&["a".into()]);
+        assert!(app.poll_timeout(false) <= Duration::from_millis(100));
+        app.apply_completed_refresh_snapshot(HostSnapshot::online(
+            "a",
+            ProbeReport::parse("load=1"),
+            5,
+        ));
+        app.apply_completed_refresh_snapshot(HostSnapshot::offline("b", "synthetic"));
+        assert!(app.poll_timeout(false) > Duration::from_secs(10));
+        assert!(app.poll_timeout(true) <= Duration::from_millis(250));
+        app.next_due
+            .insert("b".into(), Instant::now() + Duration::from_secs(1));
+        assert!(app.poll_timeout(false) <= Duration::from_secs(1));
+        app.apply(ClusterCommand::TogglePause);
+        assert!(app.poll_timeout(false) > Duration::from_secs(10));
+        app.last_good_at
+            .insert("a".into(), SystemTime::now() - Duration::from_secs(44));
+        assert!(app.poll_timeout(false) <= Duration::from_millis(1001));
+        app.last_good_at
+            .insert("a".into(), SystemTime::now() - Duration::from_secs(46));
+        assert!(app.poll_timeout(false).is_zero());
+        assert!(app.tick_freshness());
+        assert!(app.poll_timeout(false) > Duration::from_secs(10));
+        app.begin_refresh(&["b".into()]);
+        assert!(app.poll_timeout(false) <= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn incremental_probe_updates_match_a_complete_refilter_and_sort() {
+        let aliases = ["z-1", "z-2", "excluded", "Z-0", "z-3"];
+        for sort in [
+            HostSort::Inventory,
+            HostSort::Alias,
+            HostSort::State,
+            HostSort::Load,
+            HostSort::Memory,
+            HostSort::Disk,
+            HostSort::Probe,
+        ] {
+            for reverse in [false, true] {
+                for attention in [false, true] {
+                    let mut app =
+                        ClusterApp::new(aliases.iter().map(|alias| test_host(alias)).collect());
+                    app.sort = sort;
+                    app.sort_reverse = reverse;
+                    app.filter = "z-".into();
+                    app.attention_only = attention;
+                    app.rebuild_view();
+                    app.apply(ClusterCommand::Last);
+                    for i in 0..24 {
+                        let alias = aliases[i % aliases.len()];
+                        let old = app.visible.get(app.cursor).copied();
+                        let snapshot = match i % 4 {
+                            0 => HostSnapshot::online(
+                                alias,
+                                ProbeReport::parse("load=3\nmemory=10% used\nstorage=95% used"),
+                                10,
+                            ),
+                            1 => HostSnapshot::online(
+                                alias,
+                                ProbeReport::parse("load=1\nmemory=80% used\nstorage=25% used"),
+                                90,
+                            ),
+                            2 => HostSnapshot::failed(alias, "probe timed out"),
+                            _ => HostSnapshot::online(alias, ProbeReport::default(), 5),
+                        };
+                        app.begin_refresh(&[alias.into()]);
+                        app.apply_completed_refresh_snapshot(snapshot);
+                        let actual = app.visible.clone();
+                        let selected = app.visible.get(app.cursor).copied();
+                        app.rebuild_view();
+                        assert_eq!(
+                            actual, app.visible,
+                            "{sort:?} reverse={reverse} attention={attention} i={i}"
+                        );
+                        assert_eq!(
+                            selected,
+                            old.filter(|i| app.visible.contains(i))
+                                .or_else(|| app.visible.first().copied())
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn freshness_crossing_updates_paused_attention_once() {

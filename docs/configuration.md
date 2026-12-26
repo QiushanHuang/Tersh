@@ -97,6 +97,19 @@ separate actions in the same context. Modal contexts must retain a cancellation
 key. **Ctrl+C is reserved**; during a file job it cancels and waits for cleanup
 before exit. Failed printable chords replay their text in input contexts.
 
+### Editing file-workbench fields
+
+The following `input` bindings work in file filters, paths, renaming, confirmations and preview searches.
+
+| Keys | Action IDs | Effect |
+| --- | --- | --- |
+| Left, Right | `cursor_left`, `cursor_right` | Move one grapheme |
+| Home, End | `line_start`, `line_end` | Move to the start or end |
+| Delete | `delete_forward` | Delete the grapheme after the caret |
+| Ctrl+U | `clear_before_cursor` | Remove everything to the left |
+
+Existing explicit bindings and chord prefixes take priority over new implicit editing defaults. Conflicting explicit bindings are still rejected.
+
 ## Host inventory
 
 For shared inventories, observer binding, deployment and update checks, see
@@ -134,6 +147,26 @@ preview. Returning to a parent restores the departed child, and a failed path
 input stays editable. Cancellation is cooperative and preserves completed work;
 permanent deletion cannot be undone. Replacing existing directories is refused.
 
+Transfers of 64 or more top-level items check
+destinations in the background. While `Checking destination` is visible,
+the source rows remain visible and the displayed cancel key stops the check
+without starting a writer. The default bindings include Esc and Ctrl+G.
+Once the copy or move starts, Ctrl+X requests cooperative cancellation.
+
+On Unix, the workbench retains file identity from the directory listing.
+If a source changed or was replaced, press `r`, inspect it again and renew
+the selection or copy buffer. A changed destination requires a fresh choice.
+Copy replacement applies only to the conflicts that were reviewed. A late
+arrival cannot inherit an earlier replacement decision. These checks do
+not make a whole batch atomic or lock out other filesystem writers.
+
+A copy cannot replace itself or, on Unix, a hard link to the same file.
+During a recursive copy, Tersh records the names and identities of the
+objects it creates for the current top-level item. If the copy is cancelled
+or fails, cleanup only targets those entries. Files added by another writer
+may leave a partial directory to inspect. The temporary record grows with
+the number of entries in that directory and is released between items.
+
 Trash receipts belong to the work root selected at startup. Restore validates
 the receipt, stored object and original parent, then performs a no-clobber
 same-filesystem rename. Malformed records are reported and excluded. Receipts
@@ -167,6 +200,12 @@ an existing lock sidecar is normal. A concurrent state change is reported rather
 than overwritten; reopen the view/application as directed to reload it. Invalid
 or symbolic-link state files are not replaced. Saved paths must be absolute UTF-8.
 
+The interactive file workbench saves ordinary visits
+after 250 ms of inactivity, with a deadline of one second from the first
+pending visit. Opening locations, editing pins, forgetting or clearing places,
+and a normal exit flush pending changes. An abrupt termination may lose the
+latest unsaved visits. Cluster launches still record visits immediately.
+
 ## Recent task results
 
 `J` opens the active task and the latest 20 results from this session. Use `[`/`]`
@@ -189,9 +228,14 @@ total byte count is unknown. Cancelling preserves already completed operations.
 
 `L` opens a bounded log tail on the focused regular file. Space pauses/resumes;
 scrolling or `/` search pauses following so the reading position stays stable.
-`n`/`N` move between matches. Escape closes the log view. Each background poll
-reads at most 64 KiB, with automatic polling at most four times per second. The retained buffer is
+`n`/`N` move between matches. Escape closes the log view. Each background read
+fetches at most 64 KiB. The retained buffer is
 at most 2,000 lines / 256 KiB; older data and truncated lines are identified.
+
+Quiet local files on macOS use file notifications
+and a path recheck every two seconds. Continuous writes, remote volumes,
+unsupported systems and unavailable notifications use the 250 ms follow
+interval. Pausing releases the active watch and stops automatic reads.
 
 The reader reports observed file rotation, shortening and read errors. A file
 that is truncated and regrows past the old offset entirely between two polls may
@@ -269,3 +313,11 @@ actions. Use `Home` or `End` to jump to the first or last match. The selected
 row shows the effective binding and explains any unavailable action.
 Pending chord hints follow the effective keymap. Existing no-color, ASCII and
 no-motion presets continue to work without font extensions or idle animation.
+
+### Filtering, preview and action targets
+
+File filtering operates on the loaded snapshot. Press Enter to accept, or Esc to restore the previous query, marks and focus. In normal browsing, Esc clears marks first and then a committed filter. Press `r` to read directory changes. Sorting retains the focused file. AGE shows elapsed time since modification at draw time.
+
+At 80 columns the side pane shows a bounded preview. Directory samples list up to 48 direct children on macOS and Linux, respect hidden-file visibility and do not open those children. Narrow windows wait for an explicit preview. Fullscreen paging counts wrapped rows. When a log search interrupts the initial read, the first snapshot arrives before automatic following pauses.
+
+In the action picker, try `copy path` or `path copy`. Every word must match. A change of target during refresh can disable affected actions until you reopen the menu.

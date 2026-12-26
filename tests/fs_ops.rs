@@ -606,3 +606,270 @@ fn cancelled_replacement_does_not_remove_unrelated_staging_path() {
     );
     assert_eq!(std::fs::read_to_string(target).unwrap(), "original target");
 }
+
+#[test]
+fn copy_replacement_does_not_authorize_a_target_created_after_preparation() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    std::fs::write(&source, "copy").unwrap();
+    let mut appeared = false;
+    let result = tersh::fs_ops::copy_path_cancellable(&source, &target, true, &mut |_, _| {
+        if !appeared {
+            std::fs::write(&target, "arrived after submission")?;
+            appeared = true;
+        }
+        Ok(())
+    });
+    assert!(appeared && result.is_err());
+    assert_eq!(std::fs::read(target).unwrap(), b"arrived after submission");
+    assert_eq!(std::fs::read(source).unwrap(), b"copy");
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_rejects_a_different_source_or_approved_target_before_reading() {
+    for replace_source in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        let saved = root.path().join("saved");
+        std::fs::write(&source, "src").unwrap();
+        std::fs::write(&target, "old").unwrap();
+        let victim = if replace_source { &source } else { &target };
+        let modified = std::fs::metadata(victim).unwrap().modified().unwrap();
+        let mut replaced = false;
+        let result = tersh::fs_ops::copy_path_cancellable(&source, &target, true, &mut |_, _| {
+            if !replaced {
+                std::fs::rename(victim, &saved)?;
+                std::fs::write(victim, "new")?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(victim)?
+                    .set_times(std::fs::FileTimes::new().set_modified(modified))?;
+                replaced = true;
+            }
+            Ok(())
+        });
+        assert!(replaced && result.is_err());
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            if replace_source { b"old" } else { b"new" }
+        );
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            if replace_source { b"new" } else { b"src" }
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+}
+
+#[test]
+fn a_displaced_staging_file_is_never_published_as_the_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    let displaced = root.path().join("displaced");
+    std::fs::write(&source, "payload").unwrap();
+    std::fs::write(&target, "old").unwrap();
+    let mut replacement = None;
+    let result = tersh::fs_ops::copy_path_cancellable(&source, &target, true, &mut |_, n| {
+        if n > 0 && replacement.is_none() {
+            let stage = std::fs::read_dir(root.path())?
+                .map(|entry| entry.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".target.tersh-copy-")
+                })
+                .unwrap();
+            std::fs::rename(&stage, &displaced)?;
+            std::fs::write(&stage, "unrelated")?;
+            replacement = Some(stage);
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(target).unwrap(), b"old");
+    assert_eq!(std::fs::read(replacement.unwrap()).unwrap(), b"unrelated");
+    assert_eq!(std::fs::read(displaced).unwrap(), b"payload");
+}
+
+#[test]
+fn a_source_directory_swap_before_commit_keeps_the_old_target() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    let retained = root.path().join("retained");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("row.txt"), "payload").unwrap();
+    std::fs::write(&target, "old").unwrap();
+    let mut copied = false;
+    let mut swapped = false;
+    let result = tersh::fs_ops::copy_path_cancellable(&source, &target, true, &mut |path, n| {
+        if n > 0 {
+            copied = true;
+        }
+        if path == source && copied && !swapped {
+            std::fs::rename(&source, &retained)?;
+            std::fs::create_dir(&source)?;
+            swapped = true;
+        }
+        Ok(())
+    });
+    assert!(swapped && result.is_err());
+    assert_eq!(std::fs::read(target).unwrap(), b"old");
+    assert_eq!(std::fs::read(retained.join("row.txt")).unwrap(), b"payload");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_file_with_itself_or_its_hardlink_keeps_the_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("file");
+    let alias = root.path().join("hard-link");
+    std::fs::write(&source, "original").unwrap();
+    std::fs::hard_link(&source, &alias).unwrap();
+    let original = std::fs::metadata(&source).unwrap().ino();
+    for target in [&source, &alias] {
+        let error = copy_path(&source, target, true).unwrap_err();
+        assert!(error.to_string().contains("same file"));
+        assert_eq!(std::fs::metadata(target).unwrap().ino(), original);
+        assert_eq!(std::fs::read(target).unwrap(), b"original");
+    }
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn cancelled_directory_copy_preserves_an_unrelated_new_child() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let output = root.path().join("out");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("copied"), "part").unwrap();
+    let foreign = output.join("other-session.txt");
+    let result = tersh::fs_ops::copy_path_cancellable(&source, &output, false, &mut |_, bytes| {
+        if bytes > 0 {
+            std::fs::write(&foreign, "other session")?;
+            anyhow::bail!("cancel during copy");
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(foreign).unwrap(), b"other session");
+    assert!(!output.join("copied").exists());
+    assert_eq!(std::fs::read(source.join("copied")).unwrap(), b"part");
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelled_staged_tree_preserves_unrelated_files_and_replaced_children() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    let displaced = root.path().join("displaced");
+    let displaced_dir = root.path().join("displaced-dir");
+    std::fs::create_dir_all(source.join("nested/child")).unwrap();
+    std::fs::write(source.join("nested/child/leaf"), "old").unwrap();
+    std::fs::write(source.join("nested/replace"), "old").unwrap();
+    std::fs::write(source.join("nested/owned"), "clean up").unwrap();
+    std::fs::write(&target, "original").unwrap();
+    let mut copied = false;
+    let mut stage = None;
+    let result = tersh::fs_ops::copy_path_cancellable(&source, &target, true, &mut |path, n| {
+        copied |= n > 0;
+        if path == source && copied {
+            let dir = std::fs::read_dir(root.path())?
+                .map(|entry| entry.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".target.tersh-copy-")
+                })
+                .unwrap();
+            let nested = dir.join("nested");
+            std::fs::rename(nested.join("replace"), &displaced)?;
+            std::fs::write(nested.join("replace"), "new")?;
+            std::fs::write(nested.join("unexpected"), "unrelated")?;
+            std::fs::rename(nested.join("child"), &displaced_dir)?;
+            std::fs::create_dir(nested.join("child"))?;
+            std::fs::write(nested.join("child/leaf"), "new directory")?;
+            std::fs::set_permissions(nested.join("child"), std::fs::Permissions::from_mode(0o500))?;
+            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o500))?;
+            stage = Some(dir);
+            anyhow::bail!("cancel before commit");
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    let nested = stage.unwrap().join("nested");
+    assert_eq!(
+        std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+        0o500
+    );
+    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"original");
+    assert_eq!(std::fs::read(nested.join("replace")).unwrap(), b"new");
+    assert_eq!(
+        std::fs::read(nested.join("unexpected")).unwrap(),
+        b"unrelated"
+    );
+    assert_eq!(
+        std::fs::read(nested.join("child/leaf")).unwrap(),
+        b"new directory"
+    );
+    assert_eq!(
+        std::fs::metadata(nested.join("child"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o500
+    );
+    std::fs::set_permissions(nested.join("child"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!nested.join("owned").exists());
+    assert_eq!(std::fs::read(displaced).unwrap(), b"old");
+}
+
+#[test]
+fn unrecognized_staging_contents_are_never_published_over_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    std::fs::create_dir_all(source.join("child")).unwrap();
+    std::fs::write(source.join("child/note"), "copy me").unwrap();
+    std::fs::write(&target, "original").unwrap();
+    let mut foreign = None;
+    let result = tersh::fs_ops::copy_path_cancellable(&source, &target, true, &mut |_, bytes| {
+        if bytes > 0 && foreign.is_none() {
+            let dir = std::fs::read_dir(root.path())?
+                .map(|entry| entry.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".target.tersh-copy-")
+                })
+                .unwrap();
+            let extra = dir.join("child/unrelated");
+            std::fs::write(&extra, "preserve")?;
+            foreign = Some(extra);
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"original");
+    let foreign = foreign.unwrap();
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"preserve");
+    assert!(!foreign.with_file_name("note").exists());
+    copy_path(&source, &target, true).unwrap();
+    assert_eq!(
+        std::fs::read(target.join("child/note")).unwrap(),
+        b"copy me"
+    );
+}

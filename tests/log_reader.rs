@@ -107,6 +107,34 @@ fn file_truncation_and_rename_rotation_are_reported_and_followed() {
     assert_eq!(reader.snapshot().lines.last().unwrap(), "rotated");
 }
 
+#[test]
+fn idle_eof_still_detects_equal_length_rotation_and_truncation_to_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream.log");
+    std::fs::write(&path, "old\n").unwrap();
+    let mut reader = LogReader::open(&path).unwrap();
+    let idle = reader.poll().unwrap();
+    assert!(!idle.changed && !idle.has_more);
+    assert_eq!(idle.bytes_read, 0);
+
+    std::fs::rename(&path, dir.path().join("stream.log.1")).unwrap();
+    std::fs::write(&path, "new\n").unwrap();
+    let rotation = reader.poll().unwrap();
+    assert!(rotation.changed);
+    assert_eq!(rotation.bytes_read, 4);
+    assert_eq!(reader.snapshot().lines.last().unwrap(), "new");
+
+    std::fs::write(&path, "").unwrap();
+    let reset = reader.poll().unwrap();
+    assert!(reset.changed);
+    assert_eq!(reset.bytes_read, 0);
+    assert!(reader.snapshot().status.contains("truncated"));
+    assert!(!reader.poll().unwrap().changed);
+    append(&path, b"again\n");
+    assert!(reader.poll().unwrap().changed);
+    assert_eq!(reader.snapshot().lines.last().unwrap(), "again");
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinks_and_fifos_are_rejected_including_after_rotation() {

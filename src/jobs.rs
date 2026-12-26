@@ -81,35 +81,74 @@ pub struct JobHandle {
     worker: Option<JoinHandle<()>>,
 }
 
+/// A replacement is authorized for an individual observed object, never
+/// implicitly for all names in a batch.
+#[derive(Debug, Clone)]
+pub(crate) struct ItemIdentities {
+    pub(crate) source: fs_ops::FileIdentity,
+    pub(crate) replacement: Option<fs_ops::FileIdentity>,
+}
+
 impl JobHandle {
     pub fn spawn(request: JobRequest) -> Result<Self> {
-        let identities: Vec<_> = request
+        let replacing = matches!(request.kind, JobKind::Copy { replace: true, .. });
+        let directory = request
+            .destination
+            .as_deref()
+            .map(fs_ops::capture_path_identity)
+            .transpose()?;
+        let mut identities: Vec<_> = request
             .sources
             .iter()
             .map(|path| {
                 (
                     path.clone(),
-                    fs_ops::capture_path_identity(path).map_err(|error| format!("{error:#}")),
+                    fs_ops::capture_path_identity(path)
+                        .map(|source| {
+                            let replacement = if replacing {
+                                request
+                                    .destination
+                                    .as_ref()
+                                    .and_then(|dir| fs_ops::destination_for_paste(path, dir).ok())
+                                    .and_then(|target| fs_ops::capture_path_identity(&target).ok())
+                            } else {
+                                None
+                            };
+                            ItemIdentities {
+                                source,
+                                replacement,
+                            }
+                        })
+                        .map_err(|error| format!("{error:#}")),
                 )
             })
             .collect();
-        Self::spawn_validated(request, move |source, _| {
-            let (_, identity) = identities
-                .iter()
-                .find(|(path, _)| path == source)
-                .context("source identity unavailable")?;
-            match identity {
-                Ok(identity) => fs_ops::ensure_path_identity(source, identity),
-                Err(error) => bail!("{error}"),
-            }
-        })
+        identities.sort_by(|a, b| a.0.cmp(&b.0));
+        Self::spawn_validated(
+            Arc::new(request),
+            Default::default(),
+            directory,
+            move |source, _| {
+                let index = identities.partition_point(|(path, _)| path.as_path() < source);
+                let (_, identity) = identities
+                    .get(index)
+                    .filter(|(path, _)| path == source)
+                    .context("source identity unavailable")?;
+                match identity {
+                    Ok(identity) => Ok(identity.clone()),
+                    Err(error) => bail!("{error}"),
+                }
+            },
+        )
     }
 
     /// Carries the UI's captured source and approved-conflict identities into
     /// the worker; do not recapture them when a delayed prompt is accepted.
     pub(crate) fn spawn_validated(
-        request: JobRequest,
-        validate: impl Fn(&Path, Option<&Path>) -> Result<()> + Send + 'static,
+        request: Arc<JobRequest>,
+        wake: crate::wakeup::Wake,
+        directory: Option<fs_ops::FileIdentity>,
+        validate: impl Fn(&Path, Option<&Path>) -> Result<ItemIdentities> + Send + 'static,
     ) -> Result<Self> {
         if request.sources.is_empty() {
             bail!("file job has no sources");
@@ -119,6 +158,12 @@ impl JobHandle {
                 .destination
                 .as_ref()
                 .context("copy/move job requires a destination")?;
+            fs_ops::ensure_same_object(
+                destination,
+                directory
+                    .as_ref()
+                    .context("destination identity unavailable")?,
+            )?;
             if !destination.is_dir() {
                 bail!("job destination is not a directory");
             }
@@ -136,8 +181,17 @@ impl JobHandle {
         let worker = thread::Builder::new()
             .name("tersh-file-job".into())
             .spawn(move || {
-                let output = run(request, &worker_cancel, &worker_progress, &validate);
+                let output = run(
+                    &request,
+                    &worker_cancel,
+                    &worker_progress,
+                    directory.as_ref(),
+                    &validate,
+                );
+                drop(validate);
+                drop(request);
                 *worker_result.lock().unwrap_or_else(|p| p.into_inner()) = Some(output);
+                wake.notify();
             })
             .context("failed to start file worker")?;
         Ok(Self {
@@ -170,6 +224,11 @@ impl JobHandle {
 
     pub fn is_finished(&self) -> bool {
         self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+            || self
+                .result
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
     }
 }
 
@@ -185,10 +244,11 @@ impl Drop for JobHandle {
 }
 
 fn run(
-    request: JobRequest,
+    request: &JobRequest,
     cancel: &AtomicBool,
     progress: &Mutex<JobProgress>,
-    validate: &dyn Fn(&Path, Option<&Path>) -> Result<()>,
+    directory: Option<&fs_ops::FileIdentity>,
+    validate: &dyn Fn(&Path, Option<&Path>) -> Result<ItemIdentities>,
 ) -> JobResult {
     let mut result = JobResult::default();
     for (index, source) in request.sources.iter().enumerate() {
@@ -216,7 +276,7 @@ fn run(
             }
             Ok(())
         };
-        let operation = perform(&request, source, &mut observe, validate);
+        let operation = perform(request, source, &mut observe, directory, validate);
         match operation {
             Ok(true) => result.succeeded.push(source.clone()),
             Ok(false) => result.skipped.push(source.clone()),
@@ -251,7 +311,8 @@ fn perform(
     request: &JobRequest,
     source: &Path,
     observe: &mut dyn FnMut(&Path, u64) -> Result<()>,
-    validate: &dyn Fn(&Path, Option<&Path>) -> Result<()>,
+    directory: Option<&fs_ops::FileIdentity>,
+    validate: &dyn Fn(&Path, Option<&Path>) -> Result<ItemIdentities>,
 ) -> Result<bool> {
     observe(source, 0)?;
     let target = request
@@ -259,22 +320,30 @@ fn perform(
         .as_ref()
         .map(|destination| fs_ops::destination_for_paste(source, destination))
         .transpose()?;
-    validate(source, target.as_deref())?;
+    let identities = validate(source, target.as_deref())?;
+    fs_ops::ensure_path_identity(source, &identities.source).map_err(|error| {
+        anyhow::anyhow!("{error:#}. Refresh the directory before trying again.")
+    })?;
+    if let Some(parent) = request.destination.as_deref() {
+        fs_ops::ensure_same_object(
+            parent,
+            directory.context("destination identity unavailable")?,
+        )?;
+    }
     match request.kind {
         JobKind::Copy {
             replace,
             skip_conflicts,
         } => {
-            let target =
-                fs_ops::destination_for_paste(source, request.destination.as_ref().unwrap())?;
+            let target = target.context("missing transfer destination")?;
             if skip_conflicts && fs_ops::path_exists_no_follow(&target)? {
                 return Ok(false);
             }
-            fs_ops::copy_path_cancellable(source, &target, replace, observe)?;
+            let approved = identities.replacement.as_ref().filter(|_| replace);
+            fs_ops::copy_checked(source, &target, &identities.source, approved, observe)?;
         }
         JobKind::Move { skip_conflicts } => {
-            let target =
-                fs_ops::destination_for_paste(source, request.destination.as_ref().unwrap())?;
+            let target = target.context("missing transfer destination")?;
             if skip_conflicts && fs_ops::path_exists_no_follow(&target)? {
                 return Ok(false);
             }
