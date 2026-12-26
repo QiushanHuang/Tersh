@@ -48,6 +48,12 @@ workload. Compare the medians of the per-round measurements. Separate time to
 the first matching screen from time to completed work. Darwin child-process
 energy counters exclude the terminal emulator and the rest of the machine.
 
+Run `python3 scripts/verify-ssh-pty.py --self-test` to validate the screen decoder
+and SSH target guard offline. In a live test, the harness restricts Tersh to
+the requested SSH alias. The real client uses its original PATH so configured
+jump helpers can run. Follow the script's fixture requirements before using
+an authorized test host.
+
 ## What to preserve
 
 - No-clobber defaults, explicit destructive confirmations and identity checks.

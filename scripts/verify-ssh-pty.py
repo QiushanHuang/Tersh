@@ -261,6 +261,23 @@ def cluster_ssh_argv(argv, config):
     return SAFE_SSH_OPTIONS + argv  # Read-only dashboard probe is unchanged.
 
 
+def write_ssh_shim(shim, program, config, client_path):
+    """Validate Tersh's target once at the boundary to the real SSH client."""
+    shim.write_text(
+        "#!" + sys.executable + "\n"
+        "import importlib.util,os,sys\n"
+        f"s=importlib.util.spec_from_file_location('sshqa',{str(Path(__file__).resolve())!r})\n"
+        "m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\n"
+        f"a=m.cluster_ssh_argv(sys.argv[1:],{config!r})\n"
+        # The target is now validated. Run the client's own configured jump
+        # helpers with the same PATH they receive outside the test harness.
+        f"os.environ['PATH']={client_path!r}\n"
+        f"os.execv({program!r},[{program!r}]+a)\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o700)
+
+
 class Remote:
     def __init__(self, host, program):
         self.host, self.program = host, program
@@ -438,9 +455,7 @@ class Run:
         config_path.write_text(json.dumps(inventory), encoding="utf-8")
         shim_dir = self.local_root / "bin"; shim_dir.mkdir()
         shim_config = {"host": self.args.host, "remote_runner": self.runner}
-        shim = shim_dir / "ssh"
-        shim.write_text("#!" + sys.executable + "\nimport importlib.util,os,sys\ns=importlib.util.spec_from_file_location('sshqa'," + repr(str(Path(__file__).resolve())) + ");m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\na=m.cluster_ssh_argv(sys.argv[1:]," + repr(shim_config) + ")\nos.execv(" + repr(self.remote.program) + ",[" + repr(self.remote.program) + "]+a)\n", encoding="utf-8")
-        shim.chmod(0o700)
+        write_ssh_shim(shim_dir / "ssh", self.remote.program, shim_config, self.env.get("PATH", ""))
         env = dict(self.env, PATH=str(shim_dir) + os.pathsep + self.env.get("PATH", ""))
         session = Session(self, [str(self.args.local_binary), "--ui-profile", "ssh", "--c", "--cluster-config", str(config_path)], env, "cluster_ssh")
         session.expect("single authorized host probe succeeds", display_host, "OK 1", "CHK 0/1")
@@ -510,6 +525,27 @@ def self_test():
     try: cluster_ssh_argv(["different-target"], config)
     except ValueError: pass
     else: raise AssertionError("shim permitted an unauthorized alias")
+    # A trusted ProxyCommand can invoke ssh -W for its own jump. Only
+    # top-level commands from Tersh should pass through the target guard.
+    with tempfile.TemporaryDirectory(prefix="tersh-shim-") as temp:
+        root = Path(temp)
+        guard = root / "guard"
+        guard.mkdir()
+        real = root / "ssh"
+        real.write_text(
+            "#!" + sys.executable + "\nimport shutil,sys\n"
+            "print(shutil.which('ssh'))\nprint(sys.argv[-1])\n",
+            encoding="utf-8",
+        )
+        real.chmod(0o700)
+        write_ssh_shim(guard / "ssh", str(real), config, str(root))
+        guarded = dict(os.environ, PATH=str(guard) + os.pathsep + str(root))
+        found = subprocess.check_output(["ssh", *probe], env=guarded, text=True).splitlines()
+        assert found == [str(real), probe[-1]], "ProxyCommand entered the outer SSH guard again"
+        rejected = subprocess.run(["ssh", "different-target"], env=guarded, capture_output=True)
+        assert rejected.returncode != 0 and not rejected.stdout, "unexpected SSH target reached the client"
+        forwarded = subprocess.run(["ssh", "-W", "example:22", config["host"]], env=guarded, capture_output=True)
+        assert forwarded.returncode != 0 and not forwarded.stdout, "direct forwarding escaped the guard"
     compile(REMOTE_RUNNER, "remote_runner.py", "exec"); compile(SETUP, "setup.py", "exec"); compile(READ_FILES, "read_files.py", "exec")
     local = type("LocalFixture", (), {"sessions": [], "local_restorations": []})()
     session = Session(local, [sys.executable, "-c", "pass"], os.environ.copy(), "local-constructor-fixture")
